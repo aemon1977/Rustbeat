@@ -1,0 +1,15 @@
+pub mod eq_window;
+pub mod icons;
+pub mod pads;
+pub mod plugins;
+pub mod browser;
+pub mod channel_rack;
+pub mod clip_editor;
+pub mod mixer;
+pub mod piano_roll;
+pub mod playlist;
+pub mod plugin_window;
+pub mod theme;
+pub mod toolbar;
+pub mod winbar;
+pub mod layout;

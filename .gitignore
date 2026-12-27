@@ -1,0 +1,11 @@
+# compilación y paquetes
+/target
+/dist
+/tools/testclap/target
+# configuración local de compilación (lleva rutas de esta máquina)
+/.cargo
+# script de pruebas con los datos de acceso de un equipo concreto
+/scripts/test-windows.sh
+# archivos de trabajo
+*.flrs.tmp
+*.bak

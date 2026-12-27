@@ -1,0 +1,2476 @@
+use crate::dsp::{DrumVoice, EffectDspInstance, MetronomeVoice, SamplerVoice, SynthVoice};
+use crate::fm::FmVoice;
+use crate::model::{
+    Channel, ChannelInstrument, ClipKind, DrumParams, DrumType, LoopMode, MAX_INSERT, MIXER_TRACKS,
+    Pattern, ProjectState, SampleBuffer, SynthParams,
+};
+use crossbeam_channel::{Sender, unbounded};
+use parking_lot::Mutex;
+#[cfg(test)]
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+pub enum AudioCommand {
+    /// Instrumento CLAP para el canal indicado
+    AddInstrument(String, Box<crate::instrument::HostedInstrument>),
+    /// Procesador de un plugin CLAP para el efecto indicado
+    AddPlugin(u64, Box<crate::clap_host::Processor>),
+    Play,
+    Pause,
+    Stop,
+    Panic,
+    SeekStep(f32),
+    SyncProject(Box<ProjectState>),
+    PreviewChannelNoteOn {
+        channel_id: String,
+        note: i32,
+        velocity: f32,
+    },
+    PreviewDrum(DrumType),
+    PreviewSynthNoteOn {
+        params: SynthParams,
+        note: i32,
+        velocity: f32,
+    },
+    PreviewNoteOff {
+        note: i32,
+    },
+    /// Nota de un controlador MIDI; suena en el canal seleccionado
+    #[cfg(test)]
+    MidiNote(crate::input::MidiNote),
+    MidiInput(crate::input::MidiMessage),
+    /// Escuchar un archivo desde el Explorador (sustituye a la escucha anterior)
+    PreviewSample(Arc<SampleBuffer>),
+    PreviewStop,
+    PreviewVolume(f32),
+    /// Mientras se graba, la canción no vuelve al principio del bucle
+    SetRecording(bool),
+    MarkRecording(u64),
+    /// Cuenta atrás antes de reproducir: clics del metrónomo sin avanzar el cabezal (en pasos)
+    CountIn(f64),
+    /// Metrónomo audible mientras se graba aunque esté apagado en el proyecto
+    ClickWhileRecording(bool),
+    SetMonitor(Option<Box<crate::monitor::MonitorReader>>),
+    /// Oír la entrada en las inserciones armadas para grabar (o en la seleccionada si no hay ninguna)
+    MonitorAll(bool),
+}
+
+#[derive(Clone, Copy)]
+pub struct RecordingMarker {
+    pub token: u64,
+    pub step: f32,
+    pub playback: std::time::Instant,
+}
+
+struct BendPlayer {
+    channel_id: String,
+    note_id: u64,
+    note: i32,
+    kind: u8,
+    curve: Vec<(f32, f32)>,
+    age: f32,
+    /// último valor enviado al instrumento (para no repetir eventos iguales)
+    sent: f32,
+}
+
+/// Semitonos de una curva de bend (pasos, semitonos) en el paso `t`: interpola; antes del primer punto vale el primero
+pub fn bend_at(curve: &[(f32, f32)], t: f32) -> f32 {
+    let Some(first) = curve.first() else { return 0.0 };
+    if t <= first.0 {
+        return first.1;
+    }
+    for pair in curve.windows(2) {
+        if t <= pair[1].0 {
+            let span = (pair[1].0 - pair[0].0).max(f32::EPSILON);
+            return pair[0].1 + (pair[1].1 - pair[0].1) * ((t - pair[0].0) / span);
+        }
+    }
+    curve.last().map_or(0.0, |p| p.1)
+}
+
+pub struct AudioTelemetry {
+    pub is_playing: AtomicBool,
+    pub recording_marker: Mutex<Option<RecordingMarker>>,
+    pub playhead_step_bits: AtomicU32,
+    pub active_voices: AtomicU32,
+    pub cpu_pct_bits: AtomicU32,
+    pub xruns: AtomicU32,
+    pub stream_errors: AtomicU32,
+    pub buffer_frames: AtomicU32,
+    /// Canales de salida del dispositivo abierto (0 = aún no se sabe)
+    pub device_channels: AtomicU32,
+    pub compensation_frames: AtomicU32,
+    pub compensation_limited: AtomicBool,
+    pub peaks_l: [AtomicU32; MIXER_TRACKS],
+    pub peaks_r: [AtomicU32; MIXER_TRACKS],
+    pub scope: Mutex<Vec<f32>>,
+    pub audio_device_name: Mutex<String>,
+    /// Pista cuyo sonido (tras sus efectos) muestra el analizador del EQ
+    pub analyzer_track: AtomicU32,
+    pub analyzer: Mutex<Vec<f32>>,
+    /// Cambios de expresión por nota (MPE) mientras suena el transporte: (nota, EXPR_*, valor, paso)
+    pub expression: Mutex<Vec<(i32, u8, f32, f32)>>,
+}
+
+impl AudioTelemetry {
+    pub fn new(device_name: String) -> Self {
+        Self {
+            is_playing: AtomicBool::new(false),
+            recording_marker: Mutex::new(None),
+            playhead_step_bits: AtomicU32::new(0.0f32.to_bits()),
+            active_voices: AtomicU32::new(0),
+            cpu_pct_bits: AtomicU32::new(0.0f32.to_bits()),
+            xruns: AtomicU32::new(0),
+            stream_errors: AtomicU32::new(0),
+            buffer_frames: AtomicU32::new(0),
+            device_channels: AtomicU32::new(0),
+            compensation_frames: AtomicU32::new(0),
+            compensation_limited: AtomicBool::new(false),
+            peaks_l: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            peaks_r: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            scope: Mutex::new(vec![0.0; 128]),
+            audio_device_name: Mutex::new(device_name),
+            analyzer_track: AtomicU32::new(0),
+            analyzer: Mutex::new(vec![0.0; crate::eq::SPECTRUM_SIZE]),
+            expression: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn playhead_step(&self) -> f32 {
+        f32::from_bits(self.playhead_step_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn cpu_pct(&self) -> f32 {
+        f32::from_bits(self.cpu_pct_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn peak(&self, mixer_idx: usize) -> (f32, f32) {
+        if mixer_idx >= MIXER_TRACKS {
+            return (0.0, 0.0);
+        }
+        (
+            f32::from_bits(self.peaks_l[mixer_idx].load(Ordering::Relaxed)),
+            f32::from_bits(self.peaks_r[mixer_idx].load(Ordering::Relaxed)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MpeRole {
+    None,
+    Manager,
+    Member,
+}
+
+pub const DIRECT_PAIRS: usize = 8;
+
+struct LiveMidiRoute {
+    channel_id: String,
+    plugin_key: u8,
+}
+
+pub struct AudioCore {
+    pub sample_rate: f32,
+    pub playing: bool,
+    pub playhead_step: f64,
+    pub just_started: bool,
+    pub project: ProjectState,
+    pub synth_voices: Vec<SynthVoice>,
+    pub fm_voices: Vec<FmVoice>,
+    pub drum_voices: Vec<DrumVoice>,
+    pub sampler_voices: Vec<SamplerVoice>,
+    pub metronome_voices: Vec<MetronomeVoice>,
+    pub mixer_fx: Vec<Vec<(u64, EffectDspInstance)>>,
+    /// Ecualizador integrado de cada pista del Mezclador
+    track_eq: Vec<crate::eq::ParamEqDsp>,
+    seed_counter: u32,
+    recording_audio: bool,
+    recording_marker: Option<u64>,
+    count_in: f64,
+    count_in_elapsed: f64,
+    click_recording: bool,
+    monitor: Option<Box<crate::monitor::MonitorReader>>,
+    monitor_all: bool,
+    routing: crate::routing::Plan,
+    compensation: crate::routing::Compensation,
+    /// Retardo elegido por el usuario en cada inserto (`MixerTrack::delay_ms`)
+    user_delay: Vec<crate::routing::StereoDelay>,
+    /// Lo mismo para la señal que sale por los envíos (una sola línea por inserto)
+    user_delay_send: Vec<crate::routing::StereoDelay>,
+    /// Retardo global que permite «adelantar» una pista: es lo que se retrasa todo lo demás
+    user_delay_bus0: crate::routing::StereoDelay,
+    user_extra: usize,
+    instrument_delays: std::collections::HashMap<String, crate::routing::StereoDelay>,
+    midi_routes: std::collections::HashMap<(u8, i32), LiveMidiRoute>,
+    midi_deferred: std::collections::HashSet<(u8, i32)>,
+    midi_sustain: [bool; 16],
+    /// Pitch bend por canal MIDI: normalizado (-1..1) y en semitonos (normalizado × rango RPN 0)
+    midi_bend: [f32; 16],
+    /// Bend por nota pendiente de pasar a la interfaz (nota, semitonos, paso del cabezal)
+    pub(crate) pending_expression: Vec<(i32, u8, f32, f32)>,
+    /// Curvas de bend grabadas en reproducción: (canal, id de nota, curva, pasos transcurridos)
+    bend_players: Vec<BendPlayer>,
+    /// Salidas directas de pistas del Mixer a pares del dispositivo (solo al tocar por el dispositivo)
+    pub(crate) direct_out: Vec<[Vec<f32>; 2]>,
+    pub(crate) direct_used: [bool; DIRECT_PAIRS],
+    direct_enabled: bool,
+    /// Canales de salida del dispositivo: una pista dirigida a un par que no existe sale por el Maestro
+    device_channels: usize,
+    bend_norm: [f32; 16],
+    bend_range: [f32; 16],
+    /// Canales miembro de las zonas MPE inferior (maestro 1) y superior (maestro 16); 0 = zona apagada
+    mpe_lower: u8,
+    mpe_upper: u8,
+    cc_decoder: crate::midi_control::ControlDecoder,
+    param_decoder: crate::midi_control::ParamDecoder,
+    /// Segundos acumulados por paso cuando hay clips de tempo
+    tempo_map: Option<Vec<f64>>,
+    /// Exportación: el cabezal sigue más allá del final en vez de volver al principio
+    pub no_loop: bool,
+    /// Exportación de pistas separadas: salida de cada inserto, desde `stem_offset`
+    pub stems: Option<Vec<Option<(Vec<f32>, Vec<f32>)>>>,
+    pub stem_offset: usize,
+    pub plugins: std::collections::HashMap<u64, Box<crate::clap_host::Processor>>,
+    pub instruments: std::collections::HashMap<String, Box<crate::instrument::HostedInstrument>>,
+    retired_instruments: Vec<Box<crate::instrument::HostedInstrument>>,
+    /// Salida de cada instrumento en el trozo actual: (pista, ganancia izq/dcha, audio)
+    instrument_mix: Vec<(usize, [f32; 2], [[f32; 64]; 2])>,
+    /// Sustituidos: se guardan para no destruirlos en el hilo de audio
+    retired_plugins: Vec<Box<crate::clap_host::Processor>>,
+    preview: Option<SamplerVoice>,
+    preview_gain: f32,
+    pub analyzer_track: usize,
+    analyzer_ring: Vec<f32>,
+    analyzer_pos: usize,
+    duck_env: [f32; MIXER_TRACKS],
+    pub(crate) peaks_l: [f32; MIXER_TRACKS],
+    peaks_r: [f32; MIXER_TRACKS],
+    scope_buf: Vec<f32>,
+    scope_idx: usize,
+    idle_silent_samples: usize,
+}
+
+impl AudioCore {
+    pub fn new(sample_rate: f32, project: ProjectState) -> Self {
+        let mut core = Self {
+            sample_rate,
+            playing: false,
+            playhead_step: 0.0,
+            just_started: false,
+            compensation: Default::default(),
+            user_delay: (0..MIXER_TRACKS).map(|_| Default::default()).collect(),
+            user_delay_send: (0..MIXER_TRACKS).map(|_| Default::default()).collect(),
+            user_delay_bus0: Default::default(),
+            user_extra: 0,
+            instrument_delays: Default::default(),
+            routing: crate::routing::Plan::build(&project.mixer_tracks),
+            project,
+            synth_voices: Vec::with_capacity(64),
+            fm_voices: Vec::with_capacity(32),
+            drum_voices: Vec::with_capacity(64),
+            sampler_voices: Vec::with_capacity(32),
+            metronome_voices: Vec::with_capacity(8),
+            mixer_fx: (0..MIXER_TRACKS).map(|_| Vec::new()).collect(),
+            track_eq: (0..MIXER_TRACKS).map(|_| Default::default()).collect(),
+            seed_counter: 12345,
+            recording_audio: false,
+            recording_marker: None,
+            count_in: 0.0,
+            count_in_elapsed: 0.0,
+            click_recording: false,
+            monitor: None,
+            monitor_all: false,
+            midi_routes: Default::default(),
+            midi_deferred: Default::default(),
+            midi_sustain: [false; 16],
+            midi_bend: [0.0; 16],
+            pending_expression: Vec::new(),
+            bend_players: Vec::new(),
+            direct_out: Vec::new(),
+            direct_used: [false; DIRECT_PAIRS],
+            direct_enabled: false,
+            device_channels: 0,
+            bend_norm: [0.0; 16],
+            bend_range: [2.0; 16],
+            mpe_lower: 0,
+            mpe_upper: 0,
+            cc_decoder: Default::default(),
+            param_decoder: Default::default(),
+            tempo_map: None,
+            no_loop: false,
+            stems: None,
+            stem_offset: 0,
+            plugins: Default::default(),
+            instruments: Default::default(),
+            retired_instruments: Vec::new(),
+            instrument_mix: Vec::with_capacity(16),
+            retired_plugins: Vec::new(),
+            preview: None,
+            preview_gain: 0.8,
+            analyzer_track: 0,
+            analyzer_ring: vec![0.0; crate::eq::SPECTRUM_SIZE],
+            analyzer_pos: 0,
+            duck_env: [0.0; MIXER_TRACKS],
+            peaks_l: [0.0; MIXER_TRACKS],
+            peaks_r: [0.0; MIXER_TRACKS],
+            scope_buf: vec![0.0; 128],
+            scope_idx: 0,
+            idle_silent_samples: 0,
+        };
+        core.sync_mixer_fx();
+        core.tempo_map = build_tempo_map(&core.project);
+        core
+    }
+
+    pub fn sync_mixer_fx(&mut self) {
+        for (track_idx, track) in self.project.mixer_tracks.iter().enumerate() {
+            if track_idx >= self.mixer_fx.len() {
+                break;
+            }
+            let mut existing_map = std::mem::take(&mut self.mixer_fx[track_idx]);
+            let mut next_vec = Vec::with_capacity(track.effects.len());
+            for fx in &track.effects {
+                if let Some(pos) = existing_map
+                    .iter()
+                    .position(|(id, inst)| *id == fx.id && inst.matches(fx.effect_type))
+                {
+                    next_vec.push(existing_map.swap_remove(pos));
+                } else {
+                    next_vec.push((
+                        fx.id,
+                        EffectDspInstance::new(fx.effect_type, self.sample_rate),
+                    ));
+                }
+            }
+            self.mixer_fx[track_idx] = next_vec;
+        }
+    }
+
+    fn next_seed(&mut self) -> u32 {
+        self.seed_counter = self
+            .seed_counter
+            .wrapping_mul(1664525)
+            .wrapping_add(1013904223);
+        self.seed_counter
+    }
+
+    fn trigger_channel_event(
+        &mut self,
+        ch: &Channel,
+        note: i32,
+        velocity: f32,
+        pan_offset: f32,
+        duration_steps: f32,
+        note_id: Option<u64>,
+    ) {
+        let samples_per_step = self.sample_rate * 60.0 / self.project.bpm.max(30.0) / 4.0;
+        let hold_samples = if duration_steps <= 0.0 {
+            0
+        } else {
+            (duration_steps * samples_per_step) as usize
+        };
+        let pan = (ch.pan + pan_offset).clamp(-1.0, 1.0);
+
+        match &ch.instrument {
+            ChannelInstrument::Drum(dp) => {
+                let mut d = dp.clone();
+                d.pitch += (note - 60) as f32;
+                let seed = self.next_seed();
+                if self.drum_voices.len() > 64 {
+                    self.drum_voices.remove(0);
+                }
+                self.drum_voices.push(DrumVoice::new(
+                    ch.mixer_track.min(MAX_INSERT),
+                    d,
+                    velocity,
+                    pan,
+                    ch.volume,
+                    seed,
+                ));
+                let voice = self.drum_voices.last_mut().unwrap();
+                voice.channel_id = Some(ch.id.clone());
+                voice.pan_offset = pan_offset;
+                voice.note_offset = (note - 60) as f32;
+            }
+            ChannelInstrument::Synth(sp) => {
+                if self.synth_voices.len() >= 40 {
+                    self.synth_voices.remove(0);
+                }
+                let pitched_note = (note as f32 + self.project.master_pitch).round() as i32;
+                self.synth_voices.push(SynthVoice::new(
+                    ch.id.clone(),
+                    ch.mixer_track.min(MAX_INSERT),
+                    pitched_note,
+                    note_id,
+                    velocity,
+                    pan,
+                    ch.volume,
+                    sp.clone(),
+                    hold_samples,
+                ));
+                self.synth_voices.last_mut().unwrap().source_note = note;
+                self.synth_voices.last_mut().unwrap().pan_offset = pan_offset;
+            }
+            ChannelInstrument::Fm(params) => {
+                if self.fm_voices.len() >= 32 {
+                    self.fm_voices.remove(0);
+                }
+                let pitched = (note as f32 + self.project.master_pitch).round() as i32;
+                self.fm_voices.push(FmVoice::new(
+                    ch.id.clone(),
+                    ch.mixer_track.min(MAX_INSERT),
+                    pitched,
+                    note_id,
+                    velocity,
+                    pan,
+                    ch.volume,
+                    params.clone(),
+                    hold_samples,
+                ));
+                self.fm_voices.last_mut().unwrap().source_note = note;
+                self.fm_voices.last_mut().unwrap().pan_offset = pan_offset;
+            }
+            ChannelInstrument::Clap(plugin) => {
+                if let Some(instrument) = self
+                    .instruments
+                    .get_mut(&ch.id)
+                    .filter(|i| i.plugin_id() == plugin.id)
+                {
+                    let key = (note as f32 + self.project.master_pitch)
+                        .round()
+                        .clamp(0.0, 127.0) as u8;
+                    instrument.note_on(key, velocity, hold_samples);
+                }
+            }
+            ChannelInstrument::Sampler(samp) => {
+                if let Some(buf) = self.project.samples.get(&samp.sample_id).cloned() {
+                    if self.sampler_voices.len() >= 24 {
+                        self.sampler_voices.remove(0);
+                    }
+                    self.sampler_voices.push(SamplerVoice::new(
+                        ch.mixer_track.min(MAX_INSERT),
+                        buf,
+                        note,
+                        samp.pitch + self.project.master_pitch,
+                        velocity,
+                        pan,
+                        ch.volume,
+                        samp.attack,
+                        samp.release,
+                        samp.filter_cutoff,
+                        hold_samples,
+                        self.sample_rate,
+                    ));
+                    self.sampler_voices.last_mut().unwrap().channel_id = Some(ch.id.clone());
+                    self.sampler_voices.last_mut().unwrap().note_id = note_id;
+                    self.sampler_voices.last_mut().unwrap().pan_offset = pan_offset;
+                    if samp.slices > 1 {
+                        let voice = self.sampler_voices.last_mut().expect("voz recién creada");
+                        let index = (note - 60).rem_euclid(samp.slices as i32) as usize;
+                        voice.set_slice(
+                            index,
+                            samp.slices as usize,
+                            samp.pitch + self.project.master_pitch,
+                            self.sample_rate,
+                        );
+                        if samp.slice_points.len() == samp.slices as usize {
+                            let end = samp
+                                .slice_points
+                                .get(index + 1)
+                                .map_or(voice.sample.left.len(), |&e| e as usize);
+                            voice.set_range(samp.slice_points[index] as usize, end);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn handle_command(&mut self, cmd: AudioCommand) {
+        match cmd {
+            AudioCommand::AddInstrument(channel, instrument) => {
+                if let Some(old) = self.instruments.insert(channel, instrument) {
+                    self.retired_instruments.push(old);
+                }
+            }
+            AudioCommand::AddPlugin(fx_id, processor) => {
+                if let Some(old) = self.plugins.insert(fx_id, processor) {
+                    self.retired_plugins.push(old);
+                }
+            }
+            AudioCommand::CountIn(steps) => {
+                self.playing = false;
+                self.count_in = steps.max(0.0);
+                self.count_in_elapsed = 0.0;
+                self.just_started = false;
+                if self.count_in <= 0.0 {
+                    self.playing = true;
+                    self.just_started = true;
+                }
+            }
+            AudioCommand::ClickWhileRecording(on) => self.click_recording = on,
+            AudioCommand::Play => {
+                if !self.playing {
+                    self.playing = true;
+                    self.just_started = true;
+                }
+            }
+            AudioCommand::Pause => {
+                self.playing = false;
+                self.count_in = 0.0;
+                self.release_all();
+            }
+            AudioCommand::Stop => {
+                self.playing = false;
+                self.count_in = 0.0;
+                self.playhead_step = 0.0;
+                self.just_started = false;
+                self.release_all();
+            }
+            AudioCommand::Panic => {
+                self.midi_routes.clear();
+                self.midi_deferred.clear();
+                self.midi_sustain.fill(false);
+                self.instruments.values_mut().for_each(|i| i.release_all());
+                self.preview = None;
+                self.synth_voices.clear();
+                self.fm_voices.clear();
+                self.drum_voices.clear();
+                self.sampler_voices.clear();
+                self.metronome_voices.clear();
+            }
+            AudioCommand::SeekStep(s) => {
+                self.playhead_step = (s as f64).max(0.0);
+                self.just_started = self.playing;
+            }
+            AudioCommand::SyncProject(proj) => {
+                self.project = *proj;
+                self.cut_silenced_channels();
+                self.routing = crate::routing::Plan::build(&self.project.mixer_tracks);
+                self.compensation.invalidate();
+                self.sync_mixer_fx();
+                self.tempo_map = build_tempo_map(&self.project);
+            }
+            AudioCommand::PreviewChannelNoteOn {
+                channel_id,
+                note,
+                velocity,
+            } => {
+                if let Some(ch) = self
+                    .project
+                    .channels
+                    .iter()
+                    .find(|c| c.id == channel_id)
+                    .cloned()
+                {
+                    self.trigger_channel_event(&ch, note, velocity, 0.0, 0.0, None);
+                    // Note: hold_samples == 0 means hold until PreviewNoteOff for synths/samplers
+                    if matches!(ch.instrument, ChannelInstrument::Synth(_)) {
+                        if let Some(last) = self.synth_voices.last_mut() {
+                            // keep hold_samples = 0
+                            let _ = last;
+                        }
+                    }
+                }
+            }
+            AudioCommand::PreviewDrum(drum) => {
+                let seed = self.next_seed();
+                self.drum_voices.push(DrumVoice::new(
+                    0,
+                    DrumParams::default_for(drum),
+                    0.9,
+                    0.0,
+                    0.9,
+                    seed,
+                ));
+            }
+            AudioCommand::PreviewSynthNoteOn {
+                params,
+                note,
+                velocity,
+            } => {
+                if self.synth_voices.len() >= 40 {
+                    self.synth_voices.remove(0);
+                }
+                self.synth_voices.push(SynthVoice::new(
+                    "__preview__".into(),
+                    0,
+                    note,
+                    None,
+                    velocity,
+                    0.0,
+                    0.8,
+                    params,
+                    0,
+                ));
+            }
+            #[cfg(test)]
+            AudioCommand::MidiNote(n) => self.handle_midi(crate::input::MidiMessage {
+                status: if n.velocity > 0.0 { 0x90 } else { 0x80 },
+                data1: n.note.clamp(0, 127) as u8,
+                data2: (n.velocity * 127.0).clamp(0.0, 127.0) as u8,
+            }),
+            AudioCommand::MidiInput(message) => self.handle_midi(message),
+            AudioCommand::PreviewStop => self.preview = None,
+            AudioCommand::PreviewVolume(v) => self.preview_gain = v.clamp(0.0, 1.0),
+            AudioCommand::PreviewSample(buffer) => {
+                self.preview = Some(SamplerVoice::new(
+                    0,
+                    buffer,
+                    60,
+                    0.0,
+                    0.9,
+                    0.0,
+                    0.9,
+                    0.001,
+                    0.05,
+                    18000.0,
+                    0,
+                    self.sample_rate,
+                ));
+            }
+            AudioCommand::SetMonitor(reader) => self.monitor = reader,
+            AudioCommand::MonitorAll(on) => self.monitor_all = on,
+            AudioCommand::MarkRecording(token) => self.recording_marker = Some(token),
+            AudioCommand::SetRecording(on) => {
+                self.recording_audio = on;
+                if !on {
+                    self.recording_marker = None;
+                }
+            }
+            AudioCommand::PreviewNoteOff { note } => {
+                let key = (note as f32 + self.project.master_pitch)
+                    .round()
+                    .clamp(0.0, 127.0) as u8;
+                self.instruments
+                    .values_mut()
+                    .for_each(|i| i.release_live(key));
+                for v in &mut self.sampler_voices {
+                    if v.channel_id.is_some() && v.source_note == note && v.live {
+                        v.trigger_release();
+                    }
+                }
+                for v in self
+                    .fm_voices
+                    .iter_mut()
+                    .filter(|v| v.source_note == note && v.note_id.is_none())
+                {
+                    v.trigger_release();
+                }
+                for v in &mut self.synth_voices {
+                    if v.source_note == note && v.note_id.is_none() {
+                        v.trigger_release();
+                    }
+                }
+            }
+        }
+    }
+
+    fn release_midi_key(&mut self, channel: u8, note: i32) {
+        self.midi_deferred.remove(&(channel, note));
+        let Some(route) = self.midi_routes.remove(&(channel, note)) else {
+            return;
+        };
+        let id = route.channel_id;
+        for v in &mut self.synth_voices {
+            if v.channel_id == id && v.source_note == note && v.note_id.is_none() {
+                v.trigger_release();
+            }
+        }
+        for v in &mut self.fm_voices {
+            if v.channel_id == id && v.source_note == note && v.note_id.is_none() {
+                v.trigger_release();
+            }
+        }
+        for v in &mut self.sampler_voices {
+            if v.channel_id.as_deref() == Some(&id) && v.source_note == note && v.live {
+                v.trigger_release();
+            }
+        }
+        if let Some(instrument) = self.instruments.get_mut(&id) {
+            instrument.release_live(route.plugin_key);
+        }
+    }
+
+    fn set_live_bend(&mut self, id: &str, value: f32) {
+        for v in &mut self.synth_voices {
+            if v.channel_id == id && v.note_id.is_none() {
+                v.midi_bend = value;
+            }
+        }
+        for v in &mut self.fm_voices {
+            if v.channel_id == id && v.note_id.is_none() {
+                v.midi_bend = value;
+            }
+        }
+        for v in &mut self.sampler_voices {
+            if v.channel_id.as_deref() == Some(id) && v.live {
+                v.set_midi_bend(value);
+            }
+        }
+    }
+
+    fn mpe_role(&self, channel: u8) -> MpeRole {
+        let (lower, upper) = (self.mpe_lower, self.mpe_upper);
+        if lower > 0 {
+            if channel == 0 {
+                return MpeRole::Manager;
+            }
+            if channel <= lower {
+                return MpeRole::Member;
+            }
+        }
+        if upper > 0 {
+            if channel == 15 {
+                return MpeRole::Manager;
+            }
+            if (15 - upper..=14).contains(&channel) {
+                return MpeRole::Member;
+            }
+        }
+        MpeRole::None
+    }
+
+    /// Canal maestro de la zona a la que pertenece un canal miembro
+    fn mpe_manager(&self, member: u8) -> u8 {
+        if self.mpe_lower > 0 && member <= self.mpe_lower { 0 } else { 15 }
+    }
+
+    /// Canales que mueven juntos pedal y "todas las notas fuera": el maestro de una zona MPE manda en toda ella
+    fn zone_channels(&self, channel: u8) -> Vec<u8> {
+        match (self.mpe_role(channel), channel) {
+            (MpeRole::Manager, 0) => (0..=self.mpe_lower).collect(),
+            (MpeRole::Manager, _) => (15 - self.mpe_upper..=15).collect(),
+            _ => vec![channel],
+        }
+    }
+
+    /// Semitonos que suenan en las notas de un canal: en MPE, el bend del miembro más el del maestro
+    fn effective_bend(&self, channel: u8) -> f32 {
+        let own = self.midi_bend[channel as usize];
+        if self.mpe_role(channel) == MpeRole::Member {
+            own + self.midi_bend[self.mpe_manager(channel) as usize]
+        } else {
+            own
+        }
+    }
+
+    /// Notas sonando por MIDI en un canal: (canal de instrumento, nota, tecla del plugin)
+    fn live_notes_on(&self, channel: u8) -> Vec<(String, i32, u8)> {
+        self.midi_routes
+            .iter()
+            .filter(|((ch, _), _)| *ch == channel)
+            .map(|((_, note), route)| (route.channel_id.clone(), *note, route.plugin_key))
+            .collect()
+    }
+
+    /// Bend, presión o "slide" de una sola nota (MPE)
+    fn set_note_bend(&mut self, id: &str, note: i32, value: f32) {
+        for v in &mut self.synth_voices {
+            if v.channel_id == id && v.source_note == note && v.note_id.is_none() {
+                v.midi_bend = value;
+            }
+        }
+        for v in &mut self.fm_voices {
+            if v.channel_id == id && v.source_note == note && v.note_id.is_none() {
+                v.midi_bend = value;
+            }
+        }
+        for v in &mut self.sampler_voices {
+            if v.channel_id.as_deref() == Some(id) && v.source_note == note && v.live {
+                v.set_midi_bend(value);
+            }
+        }
+    }
+
+    fn apply_member_bend(&mut self, channel: u8) {
+        let semitones = self.effective_bend(channel);
+        for (id, note, key) in self.live_notes_on(channel) {
+            self.set_note_bend(&id, note, semitones);
+            if self.playing && self.pending_expression.len() < 2048 {
+                self.pending_expression
+                    .push((note, crate::instrument::EXPR_TUNING, semitones, self.playhead_step as f32));
+            }
+            if let Some(instrument) = self.instruments.get_mut(&id) {
+                instrument.note_expression(key, crate::instrument::EXPR_TUNING, semitones);
+            }
+        }
+    }
+
+    fn configure_mpe(&mut self, channel: u8, members: u8) {
+        match channel {
+            0 => self.mpe_lower = members.min(14),
+            15 => self.mpe_upper = members.min(14),
+            _ => return,
+        }
+        if self.mpe_lower + self.mpe_upper > 14 {
+            if channel == 0 {
+                self.mpe_upper = 14 - self.mpe_lower;
+            } else {
+                self.mpe_lower = 14 - self.mpe_upper;
+            }
+        }
+        // valores de partida de MPE: maestro ±2 semitonos, miembros ±48
+        for c in 0..16u8 {
+            let range = match self.mpe_role(c) {
+                MpeRole::Member => 48.0,
+                MpeRole::Manager => 2.0,
+                MpeRole::None if members == 0 => 2.0,
+                MpeRole::None => continue,
+            };
+            self.bend_range[c as usize] = range;
+            self.bend_norm[c as usize] = 0.0;
+            self.midi_bend[c as usize] = 0.0;
+        }
+    }
+
+    fn handle_midi(&mut self, message: crate::input::MidiMessage) {
+        if message.status & 0xf0 == 0xb0 {
+            let channel = message.status & 15;
+            if let Some(event) = self.param_decoder.feed(channel, message.data1, message.data2) {
+                if event.nrpn {
+                    self.project.apply_midi_source(
+                        channel,
+                        crate::midi_control::MidiSource::Nrpn(event.number),
+                        event.fraction(),
+                    );
+                } else if event.number == 0 {
+                    // rango del pitch bend: semitonos + centésimas
+                    let range = (event.msb as f32 + event.lsb as f32 / 100.0).min(96.0);
+                    self.bend_range[channel as usize] = range;
+                    self.midi_bend[channel as usize] = self.bend_norm[channel as usize] * range;
+                } else if event.number == 6 {
+                    self.configure_mpe(channel, event.msb);
+                }
+            }
+            let mut matched = false;
+            let updates = self.cc_decoder.feed(channel, message.data1, message.data2);
+            for (controller, fraction) in updates.into_iter().flatten() {
+                matched |= self.project.apply_midi_cc_fraction(channel, controller, fraction);
+            }
+            if matched {
+                return;
+            }
+        }
+        let channel = message.status & 0x0f;
+        let ci = channel as usize;
+        let note = message.data1 as i32;
+        match message.status & 0xf0 {
+            0x90 if message.data2 > 0 => {
+                self.release_midi_key(channel, note);
+                let id = self.project.selected_channel_id.clone();
+                self.handle_command(AudioCommand::PreviewChannelNoteOn {
+                    channel_id: id.clone(),
+                    note,
+                    velocity: message.data2 as f32 / 127.0,
+                });
+                let member = self.mpe_role(channel) == MpeRole::Member;
+                let plugin_key = (note as f32 + self.project.master_pitch)
+                    .round()
+                    .clamp(0.0, 127.0) as u8;
+                if member {
+                    // cada nota MPE lleva su propio bend: no se mueve el resto del instrumento
+                    let semitones = self.effective_bend(channel);
+                    self.set_note_bend(&id, note, semitones);
+                    if self.playing && semitones != 0.0 && self.pending_expression.len() < 2048 {
+                        self.pending_expression
+                            .push((note, crate::instrument::EXPR_TUNING, semitones, self.playhead_step as f32));
+                    }
+                    if let Some(instrument) = self.instruments.get_mut(&id) {
+                        instrument.note_expression(plugin_key, crate::instrument::EXPR_TUNING, semitones);
+                    }
+                } else {
+                    self.set_live_bend(&id, self.midi_bend[ci]);
+                    if let Some(instrument) = self.instruments.get_mut(&id) {
+                        let norm = self.bend_norm[ci];
+                        let raw = (8192.0 + norm * if norm < 0.0 { 8192.0 } else { 8191.0 }).round() as u16;
+                        instrument.midi([0xe0, (raw & 127) as u8, (raw >> 7) as u8]);
+                    }
+                }
+                self.midi_routes.insert(
+                    (channel, note),
+                    LiveMidiRoute {
+                        channel_id: id,
+                        plugin_key,
+                    },
+                );
+            }
+            0x80 | 0x90 => {
+                if self.midi_sustain[ci] {
+                    self.midi_deferred.insert((channel, note));
+                } else {
+                    self.release_midi_key(channel, note);
+                }
+            }
+            0xb0 if message.data1 == 64 => {
+                for zone in self.zone_channels(channel) {
+                    self.midi_sustain[zone as usize] = message.data2 >= 64;
+                    if message.data2 < 64 {
+                        while let Some(key) = self
+                            .midi_deferred
+                            .iter()
+                            .find(|(ch, _)| *ch == zone)
+                            .copied()
+                        {
+                            self.release_midi_key(key.0, key.1);
+                        }
+                    }
+                }
+            }
+            0xb0 if matches!(message.data1, 120 | 123) => {
+                for zone in self.zone_channels(channel) {
+                    self.midi_sustain[zone as usize] = false;
+                    while let Some(key) = self
+                        .midi_routes
+                        .keys()
+                        .find(|(ch, _)| *ch == zone)
+                        .copied()
+                    {
+                        self.release_midi_key(key.0, key.1);
+                    }
+                }
+            }
+            // MPE: presión y "slide" (CC 74) de un canal miembro pertenecen a su nota
+            0xd0 | 0xb0
+                if self.mpe_role(channel) == MpeRole::Member
+                    && (message.status & 0xf0 == 0xd0 || message.data1 == 74) =>
+            {
+                let (kind, value) = if message.status & 0xf0 == 0xd0 {
+                    (crate::instrument::EXPR_PRESSURE, message.data1)
+                } else {
+                    (crate::instrument::EXPR_BRIGHTNESS, message.data2)
+                };
+                for (id, note, key) in self.live_notes_on(channel) {
+                    if self.playing && self.pending_expression.len() < 2048 {
+                        self.pending_expression
+                            .push((note, kind, value as f32 / 127.0, self.playhead_step as f32));
+                    }
+                    if let Some(instrument) = self.instruments.get_mut(&id) {
+                        instrument.note_expression(key, kind, value as f32 / 127.0);
+                    }
+                }
+            }
+            0xe0 if self.mpe_role(channel) != MpeRole::None => {
+                let raw = (message.data1 as u16) | ((message.data2 as u16) << 7);
+                let norm = (raw as f32 - 8192.0) / if raw < 8192 { 8192.0 } else { 8191.0 };
+                self.bend_norm[ci] = norm;
+                self.midi_bend[ci] = norm * self.bend_range[ci];
+                let affected = match self.mpe_role(channel) {
+                    MpeRole::Manager => self.zone_channels(channel),
+                    _ => vec![channel],
+                };
+                for c in affected {
+                    self.apply_member_bend(c);
+                }
+            }
+            _ => {
+                let mut targets: std::collections::HashSet<String> = self
+                    .midi_routes
+                    .iter()
+                    .filter(|((ch, _), _)| *ch == channel)
+                    .map(|(_, route)| route.channel_id.clone())
+                    .collect();
+                targets.insert(self.project.selected_channel_id.clone());
+                if message.status & 0xf0 == 0xe0 {
+                    let raw = (message.data1 as u16) | ((message.data2 as u16) << 7);
+                    let norm = (raw as f32 - 8192.0) / if raw < 8192 { 8192.0 } else { 8191.0 };
+                    self.bend_norm[ci] = norm;
+                    let value = norm * self.bend_range[ci];
+                    self.midi_bend[ci] = value;
+                    for id in &targets {
+                        self.set_live_bend(id, value);
+                    }
+                }
+                if message.status & 0xf0 == 0xb0 && message.data1 == 121 {
+                    self.midi_sustain[ci] = false;
+                    self.midi_bend[ci] = 0.0;
+                    self.bend_norm[ci] = 0.0;
+                    for id in &targets {
+                        self.set_live_bend(id, 0.0);
+                    }
+                    while let Some(key) = self
+                        .midi_deferred
+                        .iter()
+                        .find(|(ch, _)| *ch == channel)
+                        .copied()
+                    {
+                        self.release_midi_key(key.0, key.1);
+                    }
+                }
+                for id in targets {
+                    if let Some(instrument) = self.instruments.get_mut(&id) {
+                        instrument.midi([message.status & 0xf0, message.data1, message.data2]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn swing_offset(&self, step: f64) -> f64 {
+        let idx = step.floor() as i64;
+        if idx % 2 != 0 && (step - idx as f64).abs() < 0.01 {
+            self.project.swing as f64 * 0.48
+        } else {
+            0.0
+        }
+    }
+
+    fn schedule_pattern_slice(
+        &mut self,
+        pattern: &Pattern,
+        slice_start: f64,
+        slice_end: f64,
+        include_start: bool,
+    ) {
+        let any_solo = self.project.channels.iter().any(|c| c.solo);
+        let channels = self.project.channels.clone();
+
+        for ch in &channels {
+            if ch.muted || (any_solo && !ch.solo) {
+                continue;
+            }
+            let Some(pat_data) = pattern.channels.get(&ch.id) else {
+                continue;
+            };
+
+            if !pat_data.notes.is_empty() {
+                for note in &pat_data.notes {
+                    let s = note.start_step as f64 + self.swing_offset(note.start_step as f64);
+                    let in_window = if include_start {
+                        s >= slice_start && s < slice_end
+                    } else {
+                        s > slice_start && s < slice_end
+                    };
+                    if in_window && (s < pattern.length_steps as f64) {
+                        if note.slide {
+                            let samples = note.duration_steps.max(0.2) * self.sample_rate * 60.0
+                                / self.project.bpm.max(30.0)
+                                / 4.0;
+                            let target = (note.pitch as f32 + self.project.master_pitch).round();
+                            for voice in self
+                                .synth_voices
+                                .iter_mut()
+                                .filter(|v| v.channel_id == ch.id)
+                            {
+                                voice.slide_to(target, samples);
+                            }
+                            continue;
+                        }
+                        self.trigger_channel_event(
+                            ch,
+                            note.pitch,
+                            note.velocity,
+                            note.pan,
+                            note.duration_steps.max(0.2),
+                            Some(note.id),
+                        );
+                        for (kind, curves) in [
+                            (crate::instrument::EXPR_TUNING, &pat_data.bend),
+                            (crate::instrument::EXPR_PRESSURE, &pat_data.pressure),
+                            (crate::instrument::EXPR_BRIGHTNESS, &pat_data.slide),
+                        ] {
+                            if let Some(curve) = curves.get(&note.id) {
+                                self.bend_players.retain(|p| !(p.note_id == note.id && p.kind == kind));
+                                self.bend_players.push(BendPlayer {
+                                    channel_id: ch.id.clone(),
+                                    note_id: note.id,
+                                    note: note.pitch,
+                                    kind,
+                                    curve: curve.clone(),
+                                    age: 0.0,
+                                    sent: f32::NAN,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                let len = pattern.length_steps.min(pat_data.steps.len());
+                for i in 0..len {
+                    let step_data = &pat_data.steps[i];
+                    if !step_data.active {
+                        continue;
+                    }
+                    let s = i as f64 + self.swing_offset(i as f64);
+                    let in_window = if include_start {
+                        s >= slice_start && s < slice_end
+                    } else {
+                        s > slice_start && s < slice_end
+                    };
+                    if in_window {
+                        self.trigger_channel_event(
+                            ch,
+                            60 + step_data.pitch_offset as i32,
+                            step_data.velocity,
+                            step_data.pan,
+                            0.85,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn schedule_range(&mut self, from_step: f64, to_step: f64, include_start: bool) {
+        // Metronome on beats (steps 0, 4, 8, 12...)
+        if self.project.metronome_enabled || (self.recording_audio && self.click_recording) {
+            let first_beat = (from_step / 4.0).floor() as i64;
+            let last_beat = (to_step / 4.0).ceil() as i64;
+            for b in first_beat..=last_beat {
+                let bs = (b * 4) as f64;
+                let in_win = if include_start {
+                    bs >= from_step && bs < to_step
+                } else {
+                    bs > from_step && bs < to_step
+                };
+                if in_win && bs >= 0.0 {
+                    let accent = b.rem_euclid(self.project.beats_per_bar.max(1) as i64) == 0;
+                    self.metronome_voices.push(MetronomeVoice::new(accent));
+                }
+            }
+        }
+
+        match self.project.loop_mode {
+            LoopMode::Pattern => {
+                if let Some(pat) = self.project.active_pattern().cloned() {
+                    self.schedule_pattern_slice(&pat, from_step, to_step, include_start);
+                }
+            }
+            LoopMode::Song => {
+                let any_track_solo = self.project.playlist_tracks.iter().any(|t| t.solo);
+                let clips = self.project.playlist_clips.clone();
+                let tracks = self.project.playlist_tracks.clone();
+                let patterns = self.project.patterns.clone();
+
+                for clip in &clips {
+                    if let Some(tr) = tracks.get(clip.track_index) {
+                        if tr.muted || (any_track_solo && !tr.solo) {
+                            continue;
+                        }
+                    }
+                    let c_start = clip.start_step as f64;
+                    let c_end = c_start + clip.length_steps as f64;
+                    if to_step <= c_start || from_step >= c_end {
+                        continue;
+                    }
+                    if clip.muted || !matches!(clip.kind, ClipKind::Pattern) {
+                        continue;
+                    }
+                    let Some(pat) = patterns.iter().find(|p| p.id == clip.pattern_id) else {
+                        continue;
+                    };
+                    let pat_len = (pat.length_steps as f64).max(1.0);
+                    let overlap_start = from_step.max(c_start);
+                    let overlap_end = to_step.min(c_end);
+                    let local_start = overlap_start - c_start + clip.offset_steps as f64;
+                    let local_end = overlap_end - c_start + clip.offset_steps as f64;
+
+                    let first_rep = (local_start / pat_len).floor() as i64;
+                    let last_rep = (local_end / pat_len).floor() as i64;
+                    for rep in first_rep..=last_rep {
+                        let rep_offset = rep as f64 * pat_len;
+                        let s0 = (local_start - rep_offset).max(0.0);
+                        let s1 = (local_end - rep_offset).min(pat_len);
+                        if s1 > s0 || (include_start && (s0 - 0.0).abs() < 1e-6) {
+                            let inc =
+                                if rep == first_rep && (overlap_start - from_step).abs() < 1e-6 {
+                                    include_start
+                                } else {
+                                    true
+                                };
+                            self.schedule_pattern_slice(pat, s0, s1, inc);
+                        }
+                    }
+                }
+                // Grabando con la Playlist sin patrones colocados: el patrón activo se repite de fondo
+                // para poder tocar o cantar encima, como en el modo Patrón
+                if self.recording_audio && !clips.iter().any(|c| matches!(c.kind, ClipKind::Pattern)) {
+                    if let Some(pat) = self.project.active_pattern().cloned() {
+                        let pat_len = (pat.length_steps as f64).max(1.0);
+                        let (ls, le) = (from_step.max(0.0), to_step.max(0.0));
+                        let first_rep = (ls / pat_len).floor() as i64;
+                        let last_rep = (le / pat_len).floor() as i64;
+                        for rep in first_rep..=last_rep {
+                            let off = rep as f64 * pat_len;
+                            let (s0, s1) = ((ls - off).max(0.0), (le - off).min(pat_len));
+                            if s1 > s0 || (include_start && s0 == 0.0) {
+                                self.schedule_pattern_slice(&pat, s0, s1, rep != first_rep || include_start);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Los clips de audio se leen según la posición del cabezal: saltos, bucles y parada funcionan solos.
+    fn mix_audio_clips(
+        &self,
+        step: f64,
+        bus_l: &mut [f32; MIXER_TRACKS],
+        bus_r: &mut [f32; MIXER_TRACKS],
+    ) {
+        let any_solo = self.project.playlist_tracks.iter().any(|t| t.solo);
+        let seconds_per_step = 60.0 / self.project.bpm.max(30.0) as f64 / 4.0;
+        for clip in &self.project.playlist_clips {
+            let ClipKind::Audio {
+                sample_id,
+                mixer_track,
+            } = &clip.kind
+            else {
+                continue;
+            };
+            let local = step - clip.start_step as f64;
+            if local < 0.0 || local >= clip.length_steps as f64 {
+                continue;
+            }
+            let muted = self
+                .project
+                .playlist_tracks
+                .get(clip.track_index)
+                .is_some_and(|t| t.muted || (any_solo && !t.solo));
+            if muted || clip.muted {
+                continue;
+            }
+            let Some(buf) = self.project.samples.get(sample_id) else {
+                continue;
+            };
+            // con tempo variable la posición va por segundos transcurridos: el tono no cambia
+            let seconds = match &self.tempo_map {
+                Some(map) => {
+                    seconds_at(map, step) - seconds_at(map, clip.start_step as f64)
+                        + clip.offset_steps as f64 * seconds_per_step
+                }
+                None => (local + clip.offset_steps as f64) * seconds_per_step,
+            };
+            let pos = seconds * buf.sample_rate as f64;
+            let i = pos as usize;
+            if i + 1 >= buf.left.len() {
+                continue;
+            }
+            let frac = (pos - i as f64) as f32;
+            let routed = self.project.playlist_tracks.get(clip.track_index).and_then(|t| t.mixer_track);
+            let track = routed.unwrap_or(*mixer_track).min(MAX_INSERT);
+            let mut gain = if clip.gain_db != 0.0 { 10f32.powf(clip.gain_db / 20.0) } else { 1.0 };
+            if clip.fade_in > 0.0 {
+                gain *= (local as f32 / clip.fade_in).min(1.0);
+            }
+            if clip.fade_out > 0.0 {
+                gain *= ((clip.length_steps - local as f32) / clip.fade_out).clamp(0.0, 1.0);
+            }
+            bus_l[track] += (buf.left[i] + (buf.left[i + 1] - buf.left[i]) * frac) * gain;
+            bus_r[track] += (buf.right[i] + (buf.right[i + 1] - buf.right[i]) * frac) * gain;
+        }
+    }
+
+    fn push_analyzer(&mut self, sample: f32) {
+        self.analyzer_ring[self.analyzer_pos] = sample;
+        self.analyzer_pos = (self.analyzer_pos + 1) % self.analyzer_ring.len();
+    }
+
+    /// Las últimas muestras en orden cronológico
+    pub fn copy_analyzer(&self, out: &mut [f32]) {
+        let (newer, older) = self.analyzer_ring.split_at(self.analyzer_pos);
+        out[..older.len()].copy_from_slice(older);
+        out[older.len()..].copy_from_slice(newer);
+    }
+
+    /// Suelta las notas sostenidas (la cola de cada sintetizador sigue sonando)
+    pub fn release_all(&mut self) {
+        self.midi_routes.clear();
+        self.midi_deferred.clear();
+        self.midi_sustain.fill(false);
+        self.sampler_voices
+            .iter_mut()
+            .for_each(|v| v.trigger_release());
+        self.synth_voices
+            .iter_mut()
+            .for_each(|v| v.trigger_release());
+        self.fm_voices.iter_mut().for_each(|v| v.trigger_release());
+        self.instruments.values_mut().for_each(|i| i.release_all());
+    }
+
+    /// Al silenciar un canal (o dejar otro en solo) deja de sonar lo que ya estaba tocando,
+    /// no solo las notas nuevas.
+    fn cut_silenced_channels(&mut self) {
+        let any_solo = self.project.channels.iter().any(|c| c.solo);
+        let silent: std::collections::HashSet<&str> = self
+            .project
+            .channels
+            .iter()
+            .filter(|c| c.muted || (any_solo && !c.solo))
+            .map(|c| c.id.as_str())
+            .collect();
+        if silent.is_empty() {
+            return;
+        }
+        for v in self.synth_voices.iter_mut().filter(|v| silent.contains(v.channel_id.as_str())) {
+            v.trigger_release();
+        }
+        for v in self.fm_voices.iter_mut().filter(|v| silent.contains(v.channel_id.as_str())) {
+            v.trigger_release();
+        }
+        self.drum_voices.retain(|v| v.channel_id.as_deref().is_none_or(|id| !silent.contains(id)));
+        self.sampler_voices.retain(|v| v.channel_id.as_deref().is_none_or(|id| !silent.contains(id)));
+        for (id, instrument) in self.instruments.iter_mut() {
+            if silent.contains(id.as_str()) {
+                instrument.release_all();
+            }
+        }
+    }
+
+    pub fn steps_per_sample(&self) -> f64 {
+        self.project.bpm.max(30.0) as f64 / 60.0 * 4.0 / self.sample_rate as f64
+    }
+
+    /// Los instrumentos generan por bloques; volumen, pan, silencio y solo del canal se aplican aquí
+    fn render_instruments(&mut self, frames: usize) {
+        self.instrument_mix.clear();
+        if self.instruments.is_empty() {
+            return;
+        }
+        let any_solo = self.project.channels.iter().any(|c| c.solo);
+        for channel in &self.project.channels {
+            let ChannelInstrument::Clap(plugin) = &channel.instrument else {
+                continue;
+            };
+            let Some(instrument) = self
+                .instruments
+                .get_mut(&channel.id)
+                .filter(|i| i.plugin_id() == plugin.id)
+            else {
+                continue;
+            };
+            let latency = instrument.latency_samples();
+            let mut audio = *instrument.render(plugin, frames);
+            let delay = self
+                .instrument_delays
+                .entry(channel.id.clone())
+                .or_default();
+            delay.set_length(
+                self.compensation.source[channel.mixer_track.min(MAX_INSERT)]
+                    .saturating_sub(latency),
+            );
+            for i in 0..frames {
+                let sample = delay.process([audio[0][i], audio[1][i]]);
+                audio[0][i] = sample[0];
+                audio[1][i] = sample[1];
+            }
+            let silent = channel.muted || (any_solo && !channel.solo);
+            let angle = (channel.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
+            let volume = if silent {
+                0.0
+            } else {
+                channel.volume * std::f32::consts::SQRT_2
+            };
+            self.instrument_mix.push((
+                channel.mixer_track.min(MAX_INSERT),
+                [angle.cos() * volume, angle.sin() * volume],
+                audio,
+            ));
+        }
+    }
+
+    /// Muestras de retardo global: un retardo negativo en una pista se consigue retrasando todo lo demás
+    fn user_extra_frames(&self) -> usize {
+        let earliest = self
+            .project
+            .mixer_tracks
+            .iter()
+            .skip(1)
+            .map(|t| t.delay_ms.clamp(-1000.0, 1000.0))
+            .fold(0.0_f32, f32::min);
+        (-earliest * 0.001 * self.sample_rate) as usize
+    }
+    pub fn latency_samples(&self) -> usize {
+        self.compensation.output[0] + self.user_extra_frames()
+    }
+    pub fn stem_latency_samples(&self) -> usize {
+        self.compensation.input[0] + self.user_extra_frames()
+    }
+
+    pub(crate) fn configure_compensation(&mut self) {
+        let mut fx = [0usize; MIXER_TRACKS];
+        for (i, track) in self
+            .project
+            .mixer_tracks
+            .iter()
+            .enumerate()
+            .take(MIXER_TRACKS)
+        {
+            for effect in &track.effects {
+                if effect.enabled {
+                    if let Some(reference) = &effect.plugin {
+                        if let Some(processor) = self
+                            .plugins
+                            .get(&effect.id)
+                            .filter(|p| p.plugin_id == reference.id)
+                        {
+                            fx[i] = fx[i].saturating_add(processor.latency_samples());
+                        }
+                    }
+                }
+            }
+        }
+        let mut source = [0usize; MIXER_TRACKS];
+        for channel in &self.project.channels {
+            if let ChannelInstrument::Clap(plugin) = &channel.instrument {
+                if let Some(instrument) = self
+                    .instruments
+                    .get(&channel.id)
+                    .filter(|i| i.plugin_id() == plugin.id)
+                {
+                    let track = channel.mixer_track.min(MAX_INSERT);
+                    source[track] = source[track].max(instrument.latency_samples());
+                }
+            }
+        }
+        self.compensation
+            .configure(&self.project.mixer_tracks, &self.routing, fx, source);
+    }
+
+    /// Aplica a las voces de notas con curva de bend grabada el valor que toca en este trozo
+    fn play_bend_curves(&mut self, advance_steps: f64) {
+        if self.bend_players.is_empty() {
+            return;
+        }
+        let playing = self.playing;
+        let master = self.project.master_pitch;
+        let synth = &mut self.synth_voices;
+        let fm = &mut self.fm_voices;
+        let sampler = &mut self.sampler_voices;
+        let instruments = &mut self.instruments;
+        self.bend_players.retain_mut(|p| {
+            let value = bend_at(&p.curve, p.age);
+            let mut found = false;
+            if p.kind == crate::instrument::EXPR_TUNING {
+                for v in synth.iter_mut().filter(|v| v.channel_id == p.channel_id && v.note_id == Some(p.note_id)) {
+                    v.midi_bend = value;
+                    found = true;
+                }
+                for v in fm.iter_mut().filter(|v| v.channel_id == p.channel_id && v.note_id == Some(p.note_id)) {
+                    v.midi_bend = value;
+                    found = true;
+                }
+                for v in sampler.iter_mut().filter(|v| {
+                    v.channel_id.as_deref() == Some(p.channel_id.as_str()) && v.note_id == Some(p.note_id)
+                }) {
+                    v.set_midi_bend(value);
+                    found = true;
+                }
+            }
+            if let Some(instrument) = instruments.get_mut(&p.channel_id) {
+                let key = (p.note as f32 + master).round().clamp(0.0, 127.0) as u8;
+                if instrument.held_notes() > 0 {
+                    if p.sent != value {
+                        instrument.note_expression(key, p.kind, value);
+                        p.sent = value;
+                    }
+                    found = true;
+                }
+            }
+            if playing {
+                p.age += advance_steps as f32;
+            }
+            found
+        });
+    }
+
+    fn refresh_voice_controls(&mut self) {
+        let solo = self.project.channels.iter().any(|c| c.solo);
+        let channels = &self.project.channels;
+        let master_coarse = self.project.master_pitch.round();
+        let master_fine = self.project.master_pitch - master_coarse;
+        let volume = |c: &Channel| {
+            if c.muted || (solo && !c.solo) {
+                0.0
+            } else {
+                c.volume
+            }
+        };
+        for v in &mut self.synth_voices {
+            if let Some(ch) = channels.iter().find(|c| c.id == v.channel_id) {
+                v.channel_vol = volume(ch);
+                v.pan = (ch.pan + v.pan_offset).clamp(-1.0, 1.0);
+                v.mixer_track = ch.mixer_track.min(MAX_INSERT);
+                v.note = v.source_note + master_coarse as i32;
+                v.master_fine = master_fine;
+                if let ChannelInstrument::Synth(params) = &ch.instrument {
+                    if &v.params != params {
+                        v.params.clone_from(params);
+                    }
+                }
+            }
+        }
+        for v in &mut self.fm_voices {
+            if let Some(ch) = channels.iter().find(|c| c.id == v.channel_id) {
+                v.mixer_track = ch.mixer_track.min(MAX_INSERT);
+                v.note = v.source_note + master_coarse as i32;
+                v.master_fine = master_fine;
+                if let ChannelInstrument::Fm(params) = &ch.instrument {
+                    v.update_controls(volume(ch), (ch.pan + v.pan_offset).clamp(-1.0, 1.0), params);
+                }
+            }
+        }
+        for v in &mut self.drum_voices {
+            if let Some(ch) = channels
+                .iter()
+                .find(|c| Some(&c.id) == v.channel_id.as_ref())
+            {
+                if let ChannelInstrument::Drum(params) = &ch.instrument {
+                    v.params = params.clone();
+                    v.params.pitch += v.note_offset + self.project.master_pitch;
+                }
+                v.channel_vol = volume(ch);
+                v.pan = (ch.pan + v.pan_offset).clamp(-1.0, 1.0);
+                v.mixer_track = ch.mixer_track.min(MAX_INSERT);
+            }
+        }
+        for v in &mut self.sampler_voices {
+            if let Some(ch) = channels
+                .iter()
+                .find(|c| Some(&c.id) == v.channel_id.as_ref())
+            {
+                v.channel_vol = volume(ch);
+                v.pan = (ch.pan + v.pan_offset).clamp(-1.0, 1.0);
+                v.mixer_track = ch.mixer_track.min(MAX_INSERT);
+                if let ChannelInstrument::Sampler(params) = &ch.instrument {
+                    v.update_pitch(params.pitch + self.project.master_pitch);
+                    v.attack = params.attack;
+                    v.release = params.release;
+                    v.filter_cutoff = params.filter_cutoff;
+                }
+            }
+        }
+    }
+
+    /// Activa las salidas directas por pista (solo el motor que toca por el dispositivo): `max_frames`
+    /// es el mayor bloque que se pedirá a `render_block`.
+    pub fn enable_direct_outputs(&mut self, max_frames: usize, device_channels: usize) {
+        self.direct_enabled = true;
+        self.device_channels = device_channels;
+        self.direct_out = (0..DIRECT_PAIRS).map(|_| [vec![0.0; max_frames], vec![0.0; max_frames]]).collect();
+    }
+
+    pub fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let frames = out_l.len().min(out_r.len());
+        for (pair, used) in self.direct_used.iter_mut().enumerate() {
+            if std::mem::take(used) {
+                self.direct_out[pair][0].fill(0.0);
+                self.direct_out[pair][1].fill(0.0);
+            }
+        }
+        self.user_extra = self.user_extra_frames();
+        self.user_delay_bus0.set_length(self.user_extra);
+        let has_live_audio = self.playing
+            || self.count_in > 0.0
+            || self.recording_audio
+            || self.monitor.is_some()
+            || self.preview.is_some()
+            || !self.synth_voices.is_empty()
+            || !self.fm_voices.is_empty()
+            || !self.drum_voices.is_empty()
+            || !self.sampler_voices.is_empty()
+            || !self.metronome_voices.is_empty()
+            || self.instruments.values().any(|instrument| instrument.held_notes() > 0);
+        if has_live_audio {
+            self.idle_silent_samples = 0;
+        } else {
+            self.idle_silent_samples = self.idle_silent_samples.saturating_add(frames);
+            if self.idle_silent_samples > (self.sample_rate * 4.0) as usize {
+                out_l[..frames].fill(0.0);
+                out_r[..frames].fill(0.0);
+                for i in 0..MIXER_TRACKS {
+                    self.peaks_l[i] = 0.0;
+                    self.peaks_r[i] = 0.0;
+                }
+                return;
+            }
+        }
+
+        self.configure_compensation();
+        if let Some(monitor) = &mut self.monitor {
+            monitor.prepare();
+        }
+
+        let (loop_start, mut loop_end) = match self.project.loop_mode {
+            LoopMode::Pattern => (
+                0.0,
+                self.project
+                    .active_pattern()
+                    .map(|p| p.length_steps as f64)
+                    .unwrap_or(16.0)
+                    .max(1.0),
+            ),
+            LoopMode::Song => match (self.project.song_loop_start, self.project.song_loop_end) {
+                (Some(s), Some(e)) if e > s + 1.0 => (s as f64, e as f64),
+                _ => (0.0, (self.project.song_length_steps() as f64).max(16.0)),
+            },
+        };
+        if self.no_loop || (self.recording_audio && self.project.loop_mode == LoopMode::Song) {
+            loop_end = f64::MAX;
+        }
+        let loop_span = (loop_end - loop_start).max(1.0);
+
+        // Decay peak meters smoothly per block
+        let decay = 0.86f32;
+        for i in 0..MIXER_TRACKS {
+            self.peaks_l[i] *= decay;
+            self.peaks_r[i] *= decay;
+        }
+
+        // Process in sub-blocks of 64 samples for tight step scheduling accuracy
+        let mut offset = 0;
+        let any_mixer_solo = self.project.mixer_tracks.iter().skip(1).any(|m| m.solo);
+
+        while offset < frames {
+            let chunk = (frames - offset).min(64);
+            let block_start = self.playhead_step.max(loop_start);
+            if self.playing && self.project.loop_mode == LoopMode::Song {
+                self.project.apply_automation(block_start as f32);
+            }
+            // por trozo: el tempo puede cambiar con la automatización
+            let steps_per_sample = self.steps_per_sample();
+            if self.count_in > 0.0 {
+                // cuenta atrás: un clic por pulso y el cabezal quieto hasta que termine
+                let advance = chunk as f64 * steps_per_sample;
+                let (from, to) = (self.count_in_elapsed, self.count_in_elapsed + advance);
+                let first_beat = (from / 4.0).ceil() as i64;
+                let last_beat = (to / 4.0).ceil() as i64;
+                for beat in first_beat..last_beat {
+                    let accent = beat.rem_euclid(self.project.beats_per_bar.max(1) as i64) == 0;
+                    self.metronome_voices.push(MetronomeVoice::new(accent));
+                }
+                self.count_in_elapsed = to;
+                self.count_in -= advance;
+                if self.count_in <= 0.0 {
+                    self.count_in = 0.0;
+                    self.playing = true;
+                    self.just_started = true;
+                }
+            }
+            if self.playing {
+                if self.playhead_step < loop_start {
+                    self.playhead_step = loop_start;
+                }
+                let start_step = self.playhead_step;
+                let end_step = start_step + chunk as f64 * steps_per_sample;
+                let inc_start = self.just_started;
+                self.just_started = false;
+
+                if end_step >= loop_end {
+                    self.schedule_range(start_step, loop_end, inc_start);
+                    let rem = (end_step - loop_end) % loop_span;
+                    self.schedule_range(loop_start, loop_start + rem, true);
+                    self.playhead_step = loop_start + rem;
+                } else {
+                    self.schedule_range(start_step, end_step, inc_start);
+                    self.playhead_step = end_step;
+                }
+            }
+
+            let seconds = match &self.tempo_map {
+                Some(map) => seconds_at(map, block_start),
+                None => block_start * 15.0 / self.project.bpm.max(30.0) as f64,
+            };
+            let transport = crate::instrument::PluginTransport {
+                bpm: self.project.bpm as f64,
+                beats: block_start / 4.0,
+                seconds,
+                sample_rate: self.sample_rate as f64,
+                beats_per_bar: self.project.beats_per_bar as u16,
+                playing: self.playing,
+                recording: self.recording_audio,
+            };
+            for plugin in self.plugins.values_mut() {
+                plugin.set_transport(transport);
+            }
+            for instrument in self.instruments.values_mut() {
+                instrument.set_transport(transport);
+            }
+            self.refresh_voice_controls();
+            self.play_bend_curves(chunk as f64 * steps_per_sample);
+            self.render_instruments(chunk);
+
+            let mut bus_l = [0.0f32; MIXER_TRACKS];
+            let mut bus_r = [0.0f32; MIXER_TRACKS];
+
+            for frame_i in 0..chunk {
+                bus_l.fill(0.0);
+                bus_r.fill(0.0);
+
+                for v in &mut self.synth_voices {
+                    let (l, r) = v.next_sample(self.sample_rate);
+                    let idx = v.mixer_track.min(MAX_INSERT);
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
+                }
+                for v in &mut self.fm_voices {
+                    let (l, r) = v.next_sample(self.sample_rate);
+                    let idx = v.mixer_track.min(MAX_INSERT);
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
+                }
+                for v in &mut self.drum_voices {
+                    let (l, r) = v.next_sample(self.sample_rate);
+                    let idx = v.mixer_track.min(MAX_INSERT);
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
+                }
+                for v in &mut self.sampler_voices {
+                    let (l, r) = v.next_sample(self.sample_rate);
+                    let idx = v.mixer_track.min(MAX_INSERT);
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
+                }
+                if let Some(v) = &mut self.preview {
+                    let (l, r) = v.next_sample(self.sample_rate);
+                    bus_l[0] += l * self.preview_gain;
+                    bus_r[0] += r * self.preview_gain;
+                }
+                for v in &mut self.metronome_voices {
+                    let (l, r) = v.next_sample(self.sample_rate);
+                    bus_l[0] += l;
+                    bus_r[0] += r;
+                }
+
+                if self.playing && self.project.loop_mode == LoopMode::Song {
+                    let mut step = block_start + frame_i as f64 * steps_per_sample;
+                    if step >= loop_end {
+                        step = loop_start + (step - loop_end) % loop_span;
+                    }
+                    self.mix_audio_clips(step, &mut bus_l, &mut bus_r);
+                }
+
+                if let Some(frame) = self
+                    .monitor
+                    .as_mut()
+                    .and_then(|input| input.next(self.sample_rate))
+                {
+                    let selected = self.project.selected_mixer_track;
+                    let any_armed = self.project.mixer_tracks.iter().any(|t| t.record_input.is_some());
+                    for (i, track) in self
+                        .project
+                        .mixer_tracks
+                        .iter()
+                        .enumerate()
+                        .take(MIXER_TRACKS)
+                    {
+                        let global = self.monitor_all
+                            && if any_armed { track.record_input.is_some() } else { i == selected };
+                        if !track.input_monitor && !global {
+                            continue;
+                        }
+                        let left = track.record_input.unwrap_or(0) as usize;
+                        let right = if track.record_stereo { left + 1 } else { left };
+                        if left < frame.channels && right < frame.channels {
+                            bus_l[i] += frame.samples[left];
+                            bus_r[i] += frame.samples[right];
+                        }
+                    }
+                }
+
+                // Primero se alinean los generadores locales; después, las entradas de cada bus.
+                for i in 0..MIXER_TRACKS {
+                    let v = self.compensation.native[i].process([bus_l[i], bus_r[i]]);
+                    bus_l[i] = v[0];
+                    bus_r[i] = v[1];
+                }
+                for (track, gain, audio) in &self.instrument_mix {
+                    bus_l[*track] += audio[0][frame_i] * gain[0];
+                    bus_r[*track] += audio[1][frame_i] * gain[1];
+                }
+                for i in 0..MIXER_TRACKS {
+                    let v = self.compensation.direct[i].process([bus_l[i], bus_r[i]]);
+                    bus_l[i] = v[0];
+                    bus_r[i] = v[1];
+                }
+
+                // lo que va directo al Maestro (sin inserto) también espera, como el resto de pistas
+                let v = self.user_delay_bus0.process([bus_l[0], bus_r[0]]);
+                bus_l[0] = v[0];
+                bus_r[0] = v[1];
+
+                // Señal de disparo del sidechain: lo que entra en cada pista, antes de FX y envíos
+                let keys: [f32; MIXER_TRACKS] =
+                    std::array::from_fn(|i| bus_l[i].abs().max(bus_r[i].abs()));
+                for (env, key) in self.duck_env.iter_mut().zip(keys) {
+                    // ataque instantáneo, relajación ~120 ms
+                    *env = key.max(*env * (1.0 - 1.0 / (0.12 * self.sample_rate)));
+                }
+
+                // Process Insert tracks into Master bus 0
+                for ordered in 0..self.routing.order.len() {
+                    let idx = self.routing.order[ordered];
+                    let mut l = bus_l[idx];
+                    let mut r = bus_r[idx];
+                    if idx == self.analyzer_track
+                        && l == 0.0
+                        && r == 0.0
+                        && self.mixer_fx[idx].is_empty()
+                    {
+                        self.push_analyzer(0.0);
+                    }
+                    // pista sin señal ni efectos (las colas de reverb/delay necesitan seguir): nada que hacer
+                    if l == 0.0
+                        && r == 0.0
+                        && self.mixer_fx[idx].is_empty()
+                        && !self.compensation.master[idx].has_pending()
+                        && !self.user_delay[idx].has_pending()
+                        && !self.user_delay_send[idx].has_pending()
+                        && self.project.mixer_tracks[idx].sends.iter().all(|&(to, _)| {
+                            !self
+                                .compensation
+                                .edges
+                                .get(&(idx, to))
+                                .is_some_and(|d| d.has_pending())
+                        })
+                    {
+                        continue;
+                    }
+
+                    if let Some(track) = self.project.mixer_tracks.get(idx) {
+                        if track.eq_bands.iter().any(|b| !b.is_flat()) {
+                            (l, r) = self.track_eq[idx].process(l, r, &track.eq_bands, self.sample_rate);
+                        }
+                        if let Some(fx_list) = self.mixer_fx.get_mut(idx) {
+                            for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
+                                if let Some(fx_cfg) = track.effects.get(fx_idx) {
+                                    (l, r) = apply_effect(
+                                        inst,
+                                        &mut self.plugins,
+                                        l,
+                                        r,
+                                        fx_cfg,
+                                        self.sample_rate,
+                                    );
+                                }
+                            }
+                        }
+
+                        if idx == self.analyzer_track {
+                            self.analyzer_ring[self.analyzer_pos] = (l + r) * 0.5;
+                            self.analyzer_pos = (self.analyzer_pos + 1) % self.analyzer_ring.len();
+                        }
+
+                        // Stereo Width (Mid/Side) + Phase Invert
+                        let mid = (l + r) * 0.5;
+                        let side = (l - r) * 0.5 * track.stereo_width.clamp(0.0, 2.0);
+                        let phase = if track.invert_phase { -1.0 } else { 1.0 };
+                        let sl = (mid + side) * phase;
+                        let sr = (mid - side) * phase;
+
+                        let pan_ang =
+                            (track.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
+                        let gain_l = pan_ang.cos() * std::f32::consts::SQRT_2;
+                        let gain_r = pan_ang.sin() * std::f32::consts::SQRT_2;
+                        let muted = track.muted || (any_mixer_solo && !track.solo);
+                        let mut vol = if muted { 0.0 } else { track.volume };
+                        if let Some((from, amount)) = track.sidechain {
+                            if from != idx && from < MIXER_TRACKS {
+                                vol *= 1.0
+                                    - amount.clamp(0.0, 1.0) * (self.duck_env[from] * 2.5).min(1.0);
+                            }
+                        }
+
+                        let out_tr_l = sl * gain_l * vol;
+                        let out_tr_r = sr * gain_r * vol;
+
+                        self.peaks_l[idx] = self.peaks_l[idx].max(out_tr_l.abs().min(1.5));
+                        self.peaks_r[idx] = self.peaks_r[idx].max(out_tr_r.abs().min(1.5));
+
+                        let aligned = self.compensation.master[idx].process([out_tr_l, out_tr_r]);
+                        let user_frames = ((track.delay_ms.clamp(-1000.0, 1000.0) * 0.001 * self.sample_rate) as i64 + self.user_extra as i64).max(0) as usize;
+                        self.user_delay[idx].set_length(user_frames);
+                        let aligned = self.user_delay[idx].process(aligned);
+                        self.user_delay_send[idx].set_length(user_frames);
+                        let send_out = self.user_delay_send[idx].process([out_tr_l, out_tr_r]);
+                        let direct_slot = track
+                            .output_pair
+                            .map(usize::from)
+                            .filter(|&p| self.direct_enabled && p < DIRECT_PAIRS && 2 * p + 1 < self.device_channels)
+                            .filter(|_| offset + frame_i < self.direct_out[0][0].len());
+                        if let Some(pair) = direct_slot {
+                            // salida directa al dispositivo: no pasa por el Maestro
+                            self.direct_used[pair] = true;
+                            self.direct_out[pair][0][offset + frame_i] += aligned[0];
+                            self.direct_out[pair][1][offset + frame_i] += aligned[1];
+                        } else if track.route_to_master {
+                            bus_l[0] += aligned[0];
+                            bus_r[0] += aligned[1];
+                        }
+                        if let Some(stems) = &mut self.stems {
+                            let at = self.stem_offset + offset + frame_i;
+                            if stems[idx].is_some() || out_tr_l != 0.0 || out_tr_r != 0.0 {
+                                let (left, right) = stems[idx].get_or_insert_with(Default::default);
+                                left.resize(at + 1, 0.0);
+                                right.resize(at + 1, 0.0);
+                                left[at] = aligned[0];
+                                right[at] = aligned[1];
+                            }
+                        }
+                        // Los envíos siguen el orden topológico y nunca realimentan una pista.
+                        for &(to, level) in &track.sends {
+                            if self.routing.allows(idx, to) {
+                                let aligned = self
+                                    .compensation
+                                    .edges
+                                    .get_mut(&(idx, to))
+                                    .map(|d| d.process(send_out))
+                                    .unwrap_or(send_out);
+                                bus_l[to] += aligned[0] * level;
+                                bus_r[to] += aligned[1] * level;
+                            }
+                        }
+                    }
+                }
+
+                // Process Master bus 0
+                let mut ml = bus_l[0];
+                let mut mr = bus_r[0];
+                if let Some(master) = self.project.mixer_tracks.first() {
+                    if master.eq_bands.iter().any(|b| !b.is_flat()) {
+                        (ml, mr) = self.track_eq[0].process(ml, mr, &master.eq_bands, self.sample_rate);
+                    }
+                    if let Some(fx_list) = self.mixer_fx.first_mut() {
+                        for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
+                            if let Some(fx_cfg) = master.effects.get(fx_idx) {
+                                (ml, mr) = apply_effect(
+                                    inst,
+                                    &mut self.plugins,
+                                    ml,
+                                    mr,
+                                    fx_cfg,
+                                    self.sample_rate,
+                                );
+                            }
+                        }
+                    }
+                    let mid = (ml + mr) * 0.5;
+                    let side = (ml - mr) * 0.5 * master.stereo_width.clamp(0.0, 2.0);
+                    let phase = if master.invert_phase { -1.0 } else { 1.0 };
+                    ml = (mid + side) * phase;
+                    mr = (mid - side) * phase;
+                    let m_vol = if master.muted {
+                        0.0
+                    } else {
+                        master.volume * self.project.master_volume
+                    };
+                    ml *= m_vol;
+                    mr *= m_vol;
+                }
+
+                if self.analyzer_track == 0 {
+                    self.push_analyzer((ml + mr) * 0.5);
+                }
+
+                // Soft limiter / safety clipper on output
+                ml = (ml * 0.95).tanh();
+                mr = (mr * 0.95).tanh();
+
+                self.peaks_l[0] = self.peaks_l[0].max(ml.abs());
+                self.peaks_r[0] = self.peaks_r[0].max(mr.abs());
+
+                let out_pos = offset + frame_i;
+                out_l[out_pos] = ml;
+                out_r[out_pos] = mr;
+
+                if out_pos % 4 == 0 {
+                    self.scope_buf[self.scope_idx] = (ml + mr) * 0.5;
+                    self.scope_idx = (self.scope_idx + 1) % self.scope_buf.len();
+                }
+            }
+
+            // Reap finished voices
+            self.synth_voices.retain(|v| !v.is_done());
+            self.fm_voices.retain(|v| !v.is_done());
+            self.drum_voices.retain(|v| !v.is_done());
+            self.sampler_voices.retain(|v| !v.is_done());
+            self.metronome_voices.retain(|v| !v.is_done());
+
+            offset += chunk;
+        }
+    }
+}
+
+pub struct AudioEngineHandle {
+    pub tx: Sender<AudioCommand>,
+    pub telemetry: Arc<AudioTelemetry>,
+    pub sample_rate: f32,
+    _stream: Option<cpal::Stream>,
+    running: Arc<AtomicBool>,
+}
+
+impl AudioEngineHandle {
+    /// Para el motor y suelta el dispositivo de salida (para poder abrir otro, o el mismo con otra configuración)
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        self._stream = None;
+    }
+
+    pub fn start(initial_project: ProjectState) -> Self {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+        let (tx, rx) = unbounded::<AudioCommand>();
+        let running = Arc::new(AtomicBool::new(true));
+        let host = cpal::default_host();
+        let settings = crate::audio_settings::Settings::load();
+        let device = if let Some(name) = &settings.output_device {
+            crate::audio_settings::find_device(false, name)
+        } else {
+            host.default_output_device()
+        };
+
+        let mut startup_error =
+            "No está disponible el dispositivo de salida seleccionado".to_string();
+        if let Some(dev) = device {
+            let dev_name = dev
+                .description()
+                .map(|d| crate::input::spanish_device_name(d.name()))
+                .unwrap_or_else(|_| "Salida de audio predeterminada".into());
+
+            match crate::audio_settings::output_config(&dev, &settings) {
+                Ok(default_cfg) => {
+                    let sr = default_cfg.sample_rate() as f32;
+                    let format = default_cfg.sample_format();
+                    let mut cfg: cpal::StreamConfig = default_cfg.into();
+                    if let Some(frames) = settings.buffer_frames {
+                        cfg.buffer_size = cpal::BufferSize::Fixed(frames);
+                    }
+                    let telemetry =
+                        Arc::new(AudioTelemetry::new(format!("{dev_name} ({sr:.0} Hz)")));
+                    let stream_res = match format {
+                        cpal::SampleFormat::F32 => output_stream::<f32>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::F64 => output_stream::<f64>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::I8 => output_stream::<i8>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::I16 => output_stream::<i16>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::I24 => output_stream::<cpal::I24>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::I32 => output_stream::<i32>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::I64 => output_stream::<i64>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::U8 => output_stream::<u8>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::U16 => output_stream::<u16>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::U24 => output_stream::<cpal::U24>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::U32 => output_stream::<u32>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        cpal::SampleFormat::U64 => output_stream::<u64>(
+                            &dev,
+                            cfg,
+                            initial_project.clone(),
+                            rx.clone(),
+                            Arc::clone(&telemetry),
+                            settings.output_pair as usize * 2,
+                        ),
+                        _ => Err("Formato de salida no compatible".to_string()),
+                    };
+
+                    match stream_res {
+                        Ok(stream) => match stream.play() {
+                            Ok(()) => {
+                                return Self {
+                                    tx,
+                                    telemetry,
+                                    sample_rate: sr,
+                                    _stream: Some(stream),
+                                    running,
+                                };
+                            }
+                            Err(e) => startup_error = e.to_string(),
+                        },
+                        Err(e) => startup_error = e,
+                    }
+                }
+                Err(e) => startup_error = e,
+            }
+        }
+
+        // Silent clock when the requested device/configuration is unavailable
+        let telemetry = Arc::new(AudioTelemetry::new(format!(
+            "Sin salida de audio: {startup_error}. Revisa Opciones → Configuración de audio"
+        )));
+        let tel_bg = Arc::clone(&telemetry);
+        let sr = 44100.0f32;
+        let background_running = Arc::clone(&running);
+        std::thread::spawn(move || {
+            let mut core = AudioCore::new(sr, initial_project);
+            let mut out_l = vec![0.0f32; 512];
+            let mut out_r = vec![0.0f32; 512];
+            let period = std::time::Duration::from_secs_f64(512.0 / sr as f64);
+            let mut deadline = std::time::Instant::now();
+            while background_running.load(Ordering::Relaxed) {
+                while let Ok(cmd) = rx.try_recv() {
+                    core.handle_command(cmd);
+                }
+                core.render_block(&mut out_l, &mut out_r);
+                tel_bg.is_playing.store(core.playing || core.count_in > 0.0, Ordering::Relaxed);
+                tel_bg
+                    .playhead_step_bits
+                    .store((core.playhead_step as f32).to_bits(), Ordering::Relaxed);
+                for i in 0..MIXER_TRACKS {
+                    tel_bg.peaks_l[i].store(core.peaks_l[i].to_bits(), Ordering::Relaxed);
+                    tel_bg.peaks_r[i].store(core.peaks_r[i].to_bits(), Ordering::Relaxed);
+                }
+                deadline += period;
+                let now = std::time::Instant::now();
+                if deadline > now {
+                    std::thread::sleep(deadline - now);
+                } else {
+                    deadline = now;
+                }
+            }
+        });
+
+        Self {
+            tx,
+            telemetry,
+            sample_rate: sr,
+            _stream: None,
+            running,
+        }
+    }
+
+    pub fn send(&self, cmd: AudioCommand) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+#[cfg(test)]
+pub fn render_project_to_wav(
+    project: &ProjectState,
+    path: &Path,
+    mode: LoopMode,
+) -> Result<(), String> {
+    let options = crate::export::Options {
+        mode,
+        format: crate::export::Format::Wav16,
+        sample_rate: 44100,
+        stems: false,
+        multichannel: false, only: 0,
+    };
+    crate::export::export(project, path, options).map(|_| ())
+}
+
+/// Resolución de un paso: dentro de cada uno el tempo se toma en su punto medio
+fn build_tempo_map(project: &ProjectState) -> Option<Vec<f64>> {
+    project.bpm_at(0.0)?;
+    let steps = project.song_length_steps() as usize + 64;
+    let mut total = 0.0;
+    let mut map = Vec::with_capacity(steps + 1);
+    map.push(0.0);
+    for step in 0..steps {
+        total += 15.0
+            / project
+                .bpm_at(step as f32 + 0.5)
+                .unwrap_or(project.bpm)
+                .max(30.0) as f64;
+        map.push(total);
+    }
+    Some(map)
+}
+
+fn seconds_at(map: &[f64], step: f64) -> f64 {
+    let last = map.len() - 1;
+    let index = (step.max(0.0) as usize).min(last - 1);
+    map[index] + (map[index + 1] - map[index]) * (step - index as f64)
+}
+
+fn apply_effect(
+    instance: &mut EffectDspInstance,
+    plugins: &mut std::collections::HashMap<u64, Box<crate::clap_host::Processor>>,
+    l: f32,
+    r: f32,
+    fx: &crate::model::MixerEffect,
+    sample_rate: f32,
+) -> (f32, f32) {
+    match &fx.plugin {
+        Some(wanted) if fx.enabled => match plugins.get_mut(&fx.id) {
+            Some(p) if p.plugin_id == wanted.id => p.process(l, r, fx),
+            _ => (l, r),
+        },
+        _ => instance.process(l, r, fx, sample_rate),
+    }
+}
+
+impl Drop for AudioEngineHandle {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Escribe el Maestro en el par `first` y las salidas directas de pista en el suyo (si caben en el
+/// dispositivo); si el par del Maestro no cabe, vuelve a 1-2.
+fn write_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    data: &mut [T],
+    channels: usize,
+    first: usize,
+    left: &[f32],
+    right: &[f32],
+    direct: &[[Vec<f32>; 2]],
+    used: &[bool],
+) {
+    const MAX: usize = 64;
+    let first = if first + 1 < channels { first } else { 0 };
+    for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
+        if channels == 1 {
+            frame[0] = T::from_sample((left[i] + right[i]) * 0.5);
+            continue;
+        }
+        let mut sums = [0.0f32; MAX];
+        if first + 1 < MAX {
+            sums[first] = left[i];
+            sums[first + 1] = right[i];
+        }
+        for (pair, buffers) in direct.iter().enumerate() {
+            let c = pair * 2;
+            if used.get(pair).copied().unwrap_or(false) && c + 1 < channels.min(MAX) {
+                sums[c] += buffers[0][i];
+                sums[c + 1] += buffers[1][i];
+            }
+        }
+        for (c, slot) in frame.iter_mut().enumerate() {
+            *slot = T::from_sample(if c < MAX { sums[c] } else { 0.0 });
+        }
+    }
+}
+
+fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    dev: &cpal::Device,
+    cfg: cpal::StreamConfig,
+    project: ProjectState,
+    rx_cb: crossbeam_channel::Receiver<AudioCommand>,
+    tel_cb: Arc<AudioTelemetry>,
+    first_channel: usize,
+) -> Result<cpal::Stream, String> {
+    use cpal::traits::DeviceTrait;
+    const SCRATCH: usize = 2048;
+    let sr = cfg.sample_rate as f32;
+    let channels = cfg.channels as usize;
+    let mut core = AudioCore::new(sr, project);
+    core.enable_direct_outputs(SCRATCH, channels);
+    tel_cb.device_channels.store(channels as u32, Ordering::Relaxed);
+    let mut out_l = vec![0.0f32; SCRATCH];
+    let mut out_r = vec![0.0f32; SCRATCH];
+    let error_telemetry = Arc::clone(&tel_cb);
+    dev.build_output_stream(
+        cfg,
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let start_t = std::time::Instant::now();
+            while let Ok(cmd) = rx_cb.try_recv() {
+                core.handle_command(cmd);
+            }
+
+            // durante la cuenta atrás el paso es virtual (anterior al inicio) y puede ser negativo
+            let recording_step = (core.playhead_step - core.count_in) as f32;
+            let frames = data.len() / channels.max(1);
+            tel_cb.buffer_frames.store(frames as u32, Ordering::Relaxed);
+
+            core.analyzer_track = tel_cb.analyzer_track.load(Ordering::Relaxed) as usize;
+            // Scratch storage is allocated once, even when the device changes callback size.
+            for chunk in data.chunks_mut(SCRATCH * channels) {
+                let count = chunk.len() / channels;
+                core.render_block(&mut out_l[..count], &mut out_r[..count]);
+                write_output(chunk, channels, first_channel, &out_l[..count], &out_r[..count], &core.direct_out, &core.direct_used);
+            }
+            if let Some(token) = core.recording_marker {
+                let stamp = info.timestamp();
+                if let Some(delay) = stamp.playback.checked_duration_since(stamp.callback) {
+                    let pdc = std::time::Duration::from_secs_f64(
+                        core.latency_samples() as f64 / sr as f64,
+                    );
+                    if let Some(playback) = start_t.checked_add(delay + pdc) {
+                        if let Some(mut marker) = tel_cb.recording_marker.try_lock() {
+                            *marker = Some(RecordingMarker {
+                                token,
+                                step: recording_step,
+                                playback,
+                            });
+                            core.recording_marker = None;
+                        }
+                    }
+                }
+            }
+            if !core.pending_expression.is_empty() {
+                if let Some(mut e) = tel_cb.expression.try_lock() {
+                    if e.len() < 4096 {
+                        e.append(&mut core.pending_expression);
+                    } else {
+                        core.pending_expression.clear();
+                    }
+                }
+            }
+            if let Some(mut a) = tel_cb.analyzer.try_lock() {
+                core.copy_analyzer(&mut a);
+            }
+
+            tel_cb
+                .compensation_frames
+                .store(core.latency_samples() as u32, Ordering::Relaxed);
+            tel_cb
+                .compensation_limited
+                .store(core.compensation.limited, Ordering::Relaxed);
+            tel_cb.is_playing.store(core.playing || core.count_in > 0.0, Ordering::Relaxed);
+            tel_cb
+                .playhead_step_bits
+                .store((core.playhead_step as f32).to_bits(), Ordering::Relaxed);
+            let voices = core.fm_voices.len()
+                + core.synth_voices.len()
+                + core.drum_voices.len()
+                + core.sampler_voices.len()
+                + core
+                    .instruments
+                    .values()
+                    .map(|i| i.held_notes())
+                    .sum::<usize>();
+            tel_cb.active_voices.store(voices as u32, Ordering::Relaxed);
+
+            for i in 0..MIXER_TRACKS {
+                tel_cb.peaks_l[i].store(core.peaks_l[i].to_bits(), Ordering::Relaxed);
+                tel_cb.peaks_r[i].store(core.peaks_r[i].to_bits(), Ordering::Relaxed);
+            }
+            if let Some(mut s) = tel_cb.scope.try_lock() {
+                s.copy_from_slice(&core.scope_buf);
+            }
+            let budget_s = frames as f32 / sr;
+            let pct = start_t.elapsed().as_secs_f32() / budget_s.max(f32::EPSILON) * 100.0;
+            tel_cb.cpu_pct_bits.store(pct.to_bits(), Ordering::Relaxed);
+        },
+        move |err| {
+            if err.kind() == cpal::ErrorKind::Xrun {
+                error_telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+            } else {
+                error_telemetry
+                    .stream_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        },
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn pcm_output_preserves_stereo_and_silences_extra_channels() {
+        let mut output = [1i16; 8];
+        write_output(&mut output, 4, 0, &[0.5, -0.5], &[-0.25, 0.25], &[], &[]);
+        assert_eq!(output, [16384, -8192, 0, 0, -16384, 8192, 0, 0]);
+    }
+
+    #[test]
+    fn output_pair_selects_channels_and_falls_back_when_the_device_is_too_small() {
+        let mut output = [1.0f32; 8];
+        write_output(&mut output, 4, 2, &[0.5, -0.5], &[-0.25, 0.25], &[], &[]);
+        assert_eq!(output, [0.0, 0.0, 0.5, -0.25, 0.0, 0.0, -0.5, 0.25]);
+        let mut small = [1.0f32; 4];
+        write_output(&mut small, 2, 2, &[0.5, -0.5], &[-0.25, 0.25], &[], &[]);
+        assert_eq!(small, [0.5, -0.25, -0.5, 0.25], "sin canales suficientes vuelve a 1-2");
+    }
+
+    #[test]
+    fn direct_track_outputs_go_to_their_own_channels_and_are_ignored_when_they_do_not_fit() {
+        let direct = vec![
+            [vec![0.0; 1], vec![0.0; 1]],
+            [vec![0.5; 1], vec![-0.5; 1]],
+        ];
+        let mut four = [9.0f32; 4];
+        write_output(&mut four, 4, 0, &[0.1], &[0.2], &direct, &[false, true]);
+        assert_eq!(four, [0.1, 0.2, 0.5, -0.5]);
+        let mut two = [9.0f32; 2];
+        write_output(&mut two, 2, 0, &[0.1], &[0.2], &direct, &[false, true]);
+        assert_eq!(two, [0.1, 0.2], "un dispositivo estéreo no tiene el par 3-4");
+        // el Maestro y una pista directa pueden compartir par: se suman
+        let mut shared = [9.0f32; 4];
+        write_output(&mut shared, 4, 2, &[0.1], &[0.2], &direct, &[false, true]);
+        assert_eq!(shared, [0.0, 0.0, 0.6, -0.3]);
+    }
+
+    #[test]
+    fn mono_output_averages_channels_and_unsigned_silence_is_centered() {
+        let mut mono = [0.0f32; 2];
+        write_output(&mut mono, 1, 0, &[1.0, -0.5], &[-1.0, 1.0], &[], &[]);
+        assert_eq!(mono, [0.0, 0.25]);
+        let mut unsigned = [0u16; 4];
+        write_output(&mut unsigned, 4, 0, &[0.0], &[0.0], &[], &[]);
+        assert_eq!(unsigned, [32768; 4]);
+    }
+}

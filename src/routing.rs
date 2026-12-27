@@ -1,0 +1,312 @@
+//! Orden de procesamiento de los insertos. Rechaza realimentación incluso en archivos alterados.
+use crate::model::{MIXER_TRACKS, MixerTrack};
+
+pub struct Plan {
+    pub order: Vec<usize>,
+    edges: [[bool; MIXER_TRACKS]; MIXER_TRACKS],
+}
+
+fn reaches(edges: &[[bool; MIXER_TRACKS]; MIXER_TRACKS], start: usize, target: usize) -> bool {
+    let mut pending = vec![start];
+    let mut seen = [false; MIXER_TRACKS];
+    while let Some(node) = pending.pop() {
+        if node == target {
+            return true;
+        }
+        if seen[node] {
+            continue;
+        }
+        seen[node] = true;
+        for (next, &edge) in edges[node].iter().enumerate() {
+            if edge && !seen[next] {
+                pending.push(next);
+            }
+        }
+    }
+    false
+}
+
+impl Plan {
+    pub fn build(tracks: &[MixerTrack]) -> Self {
+        let count = tracks.len().min(MIXER_TRACKS);
+        let mut edges = [[false; MIXER_TRACKS]; MIXER_TRACKS];
+        for from in 1..count {
+            for &(to, level) in &tracks[from].sends {
+                if to > 0
+                    && to < count
+                    && from != to
+                    && level.is_finite()
+                    && !reaches(&edges, to, from)
+                {
+                    edges[from][to] = true;
+                }
+            }
+        }
+        let mut indegree = [0usize; MIXER_TRACKS];
+        for row in &edges {
+            for (to, &edge) in row.iter().enumerate() {
+                if edge {
+                    indegree[to] += 1;
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(count.saturating_sub(1));
+        let mut done = [false; MIXER_TRACKS];
+        while let Some(node) = (1..count).find(|&n| !done[n] && indegree[n] == 0) {
+            done[node] = true;
+            order.push(node);
+            for (to, &edge) in edges[node].iter().enumerate() {
+                if edge {
+                    indegree[to] -= 1;
+                }
+            }
+        }
+        Self { order, edges }
+    }
+
+    pub fn allows(&self, from: usize, to: usize) -> bool {
+        from < MIXER_TRACKS && to < MIXER_TRACKS && self.edges[from][to]
+    }
+}
+
+pub fn can_send(tracks: &[MixerTrack], from: usize, to: usize) -> bool {
+    if from == 0
+        || to == 0
+        || from == to
+        || from >= tracks.len()
+        || to >= tracks.len()
+        || from >= MIXER_TRACKS
+        || to >= MIXER_TRACKS
+    {
+        return false;
+    }
+    !reaches(&Plan::build(tracks).edges, to, from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ProjectState;
+
+    #[test]
+    fn backward_bus_is_processed_after_its_sources_and_cycles_are_rejected() {
+        let mut p = ProjectState::new_empty();
+        p.mixer_tracks[7].sends = vec![(2, 1.0)];
+        p.mixer_tracks[2].sends = vec![(1, 0.8)];
+        let plan = Plan::build(&p.mixer_tracks);
+        let pos = |n| plan.order.iter().position(|v| *v == n).unwrap();
+        assert!(pos(7) < pos(2) && pos(2) < pos(1));
+        assert!(!can_send(&p.mixer_tracks, 1, 7));
+        assert!(!can_send(&p.mixer_tracks, 2, 2));
+        p.mixer_tracks[1].sends = vec![(7, 1.0)];
+        let repaired = Plan::build(&p.mixer_tracks);
+        assert_eq!(repaired.order.len(), MIXER_TRACKS - 1);
+        assert!(!(repaired.allows(1, 7) && repaired.allows(7, 2) && repaired.allows(2, 1)));
+    }
+}
+
+#[derive(Default)]
+pub struct StereoDelay {
+    data: Vec<[f32; 2]>,
+    position: usize,
+    nonzero: usize,
+}
+
+impl StereoDelay {
+    pub fn set_length(&mut self, frames: usize) {
+        if self.data.len() != frames {
+            self.data = vec![[0.0; 2]; frames];
+            self.position = 0;
+            self.nonzero = 0;
+        }
+    }
+    pub fn has_pending(&self) -> bool {
+        self.nonzero > 0
+    }
+    pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        if self.data.is_empty() {
+            return input;
+        }
+        let output = self.data[self.position];
+        if output[0] != 0.0 || output[1] != 0.0 {
+            self.nonzero -= 1;
+        }
+        if input[0] != 0.0 || input[1] != 0.0 {
+            self.nonzero += 1;
+        }
+        self.data[self.position] = input;
+        self.position = (self.position + 1) % self.data.len();
+        output
+    }
+}
+
+/// Alineación de las entradas locales, envíos y salidas al Master. Las líneas se reutilizan.
+pub struct Compensation {
+    pub native: Vec<StereoDelay>,
+    pub direct: Vec<StereoDelay>,
+    pub master: Vec<StereoDelay>,
+    pub edges: std::collections::HashMap<(usize, usize), StereoDelay>,
+    pub source: [usize; MIXER_TRACKS],
+    pub input: [usize; MIXER_TRACKS],
+    pub output: [usize; MIXER_TRACKS],
+    signature: Vec<usize>,
+    pub limited: bool,
+}
+
+impl Default for Compensation {
+    fn default() -> Self {
+        Self {
+            native: (0..MIXER_TRACKS).map(|_| StereoDelay::default()).collect(),
+            direct: (0..MIXER_TRACKS).map(|_| StereoDelay::default()).collect(),
+            master: (0..MIXER_TRACKS).map(|_| StereoDelay::default()).collect(),
+            edges: Default::default(),
+            source: [0; MIXER_TRACKS],
+            input: [0; MIXER_TRACKS],
+            output: [0; MIXER_TRACKS],
+            signature: Vec::new(),
+            limited: false,
+        }
+    }
+}
+
+impl Compensation {
+    pub fn invalidate(&mut self) {
+        self.signature.clear();
+    }
+
+    pub fn configure(
+        &mut self,
+        tracks: &[MixerTrack],
+        plan: &Plan,
+        fx: [usize; MIXER_TRACKS],
+        source: [usize; MIXER_TRACKS],
+    ) {
+        if self.signature.len() == MIXER_TRACKS * 2
+            && self.signature[..MIXER_TRACKS] == fx
+            && self.signature[MIXER_TRACKS..] == source
+        {
+            return;
+        }
+        self.signature.clear();
+        self.signature.extend(fx);
+        self.signature.extend(source);
+        self.source = source;
+        self.input = source;
+        self.output = [0; MIXER_TRACKS];
+        for &to in &plan.order {
+            for from in 1..tracks.len().min(MIXER_TRACKS) {
+                if plan.allows(from, to) {
+                    self.input[to] = self.input[to].max(self.output[from]);
+                }
+            }
+            self.output[to] = self.input[to].saturating_add(fx[to]);
+        }
+        for (i, track) in tracks.iter().enumerate().skip(1).take(MIXER_TRACKS - 1) {
+            if track.route_to_master {
+                self.input[0] = self.input[0].max(self.output[i]);
+            }
+        }
+        self.output[0] = self.input[0].saturating_add(fx[0]);
+        // Un plugin defectuoso no debe poder reservar memoria ilimitada por anunciar un retardo enorme.
+        let total = (0..MIXER_TRACKS)
+            .map(|i| {
+                self.source[i]
+                    .saturating_add(self.input[i].saturating_sub(self.source[i]))
+                    .saturating_add(self.input[0].saturating_sub(self.output[i]))
+            })
+            .fold(0usize, usize::saturating_add);
+        let mut edge_total = 0usize;
+        for from in 1..MIXER_TRACKS {
+            for to in 1..MIXER_TRACKS {
+                if plan.allows(from, to) {
+                    edge_total =
+                        edge_total.saturating_add(self.input[to].saturating_sub(self.output[from]));
+                }
+            }
+        }
+        self.limited = total.saturating_add(edge_total) > 8_000_000
+            || self.output.iter().any(|&v| v > 1_000_000);
+        if self.limited {
+            self.source.fill(0);
+            self.input.fill(0);
+            self.output.fill(0);
+        }
+        for i in 0..MIXER_TRACKS {
+            self.native[i].set_length(self.source[i]);
+            self.direct[i].set_length(self.input[i].saturating_sub(self.source[i]));
+            self.master[i].set_length(if i > 0 {
+                self.input[0].saturating_sub(self.output[i])
+            } else {
+                0
+            });
+        }
+        self.edges.retain(|&(from, to), _| plan.allows(from, to));
+        for from in 1..MIXER_TRACKS {
+            for to in 1..MIXER_TRACKS {
+                if plan.allows(from, to) {
+                    self.edges
+                        .entry((from, to))
+                        .or_default()
+                        .set_length(self.input[to].saturating_sub(self.output[from]));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compensation_tests {
+    use super::*;
+    use crate::model::ProjectState;
+
+    #[test]
+    fn parallel_sources_and_backward_sends_arrive_together() {
+        let mut p = ProjectState::new_empty();
+        p.mixer_tracks[5].sends = vec![(2, 1.0)];
+        let plan = Plan::build(&p.mixer_tracks);
+        let mut fx = [0; MIXER_TRACKS];
+        fx[5] = 64;
+        let mut c = Compensation::default();
+        c.configure(&p.mixer_tracks, &plan, fx, [0; MIXER_TRACKS]);
+        assert_eq!(c.input[2], 64);
+        assert_eq!(c.output[0], 64);
+        let mut mock_fx = StereoDelay::default();
+        mock_fx.set_length(64);
+        let mut result = Vec::new();
+        for n in 0..192 {
+            let impulse = if n == 0 { 1.0 } else { 0.0 };
+            let processed = mock_fx.process([impulse; 2]);
+            let send = c.edges.get_mut(&(5, 2)).unwrap().process(processed);
+            let local_bus = c.direct[2].process([impulse; 2]);
+            let bus = c.master[2].process([local_bus[0] + send[0]; 2]);
+            let source = c.master[5].process(processed);
+            let parallel = c.master[3].process([impulse; 2]);
+            result.push(bus[0] + source[0] + parallel[0]);
+        }
+        assert_eq!(result[64], 4.0);
+        assert!(result.iter().enumerate().all(|(i, &v)| i == 64 || v == 0.0));
+    }
+
+    #[test]
+    fn delay_tails_survive_silence_and_excessive_latency_is_bounded() {
+        let mut delay = StereoDelay::default();
+        delay.set_length(5);
+        assert_eq!(delay.process([1.0, -1.0]), [0.0; 2]);
+        for _ in 0..4 {
+            assert_eq!(delay.process([0.0; 2]), [0.0; 2]);
+        }
+        assert_eq!(delay.process([0.0; 2]), [1.0, -1.0]);
+        let p = ProjectState::new_empty();
+        let mut c = Compensation::default();
+        let mut fx = [0; MIXER_TRACKS];
+        fx[1] = usize::MAX;
+        c.configure(
+            &p.mixer_tracks,
+            &Plan::build(&p.mixer_tracks),
+            fx,
+            [0; MIXER_TRACKS],
+        );
+        assert!(c.limited);
+        assert_eq!(c.output[0], 0);
+    }
+}

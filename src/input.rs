@@ -1,0 +1,564 @@
+//! Entradas en vivo: teclado/controlador MIDI y grabación de micrófono o línea.
+use crate::audio::AudioCommand;
+use crate::model::SampleBuffer;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use midir::{Ignore, MidiInput, MidiInputConnection};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiNote {
+    pub note: i32,
+    /// 0.0 = nota soltada
+    pub velocity: f32,
+}
+
+/// Mensaje de canal validado. Los datos no pueden contener bytes de estado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidiMessage {
+    pub status: u8,
+    pub data1: u8,
+    pub data2: u8,
+}
+
+pub fn parse_message(msg: &[u8]) -> Option<MidiMessage> {
+    let status = *msg.first()?;
+    if !(0x80..=0xef).contains(&status) {
+        return None;
+    }
+    let len = if matches!(status & 0xf0, 0xc0 | 0xd0) {
+        2
+    } else {
+        3
+    };
+    if msg.len() < len || msg[1..len].iter().any(|b| *b >= 128) {
+        return None;
+    }
+    Some(MidiMessage {
+        status,
+        data1: msg[1],
+        data2: if len == 3 { msg[2] } else { 0 },
+    })
+}
+
+pub fn parse_midi(msg: &[u8]) -> Option<MidiNote> {
+    let message = parse_message(msg)?;
+    let velocity = match message.status & 0xf0 {
+        0x90 => message.data2 as f32 / 127.0,
+        0x80 => 0.0,
+        _ => return None,
+    };
+    Some(MidiNote {
+        note: message.data1 as i32,
+        velocity,
+    })
+}
+
+pub struct MidiHub {
+    connections: Vec<MidiInputConnection<()>>,
+    pub ports: Vec<String>,
+    /// Copia de las notas para la interfaz (grabación en Piano Roll).
+    pub events: Receiver<MidiNote>,
+    events_tx: Sender<MidiNote>,
+    pub controls: Receiver<MidiMessage>,
+    controls_tx: Sender<MidiMessage>,
+}
+
+impl MidiHub {
+    pub fn new(audio_tx: Sender<AudioCommand>) -> Self {
+        let (events_tx, events) = unbounded();
+        let (controls_tx, controls) = crossbeam_channel::bounded(1024);
+        let mut hub = Self {
+            connections: Vec::new(),
+            ports: Vec::new(),
+            events,
+            events_tx,
+            controls_tx,
+            controls,
+        };
+        hub.rescan(audio_tx);
+        hub
+    }
+
+    /// Conecta todas las entradas MIDI disponibles.
+    pub fn rescan(&mut self, audio_tx: Sender<AudioCommand>) {
+        self.connections.clear();
+        self.ports.clear();
+        let Ok(probe) = MidiInput::new("Rustbeat") else {
+            return;
+        };
+        for port in probe.ports() {
+            let name = probe
+                .port_name(&port)
+                .unwrap_or_else(|_| "Entrada MIDI".into());
+            let Ok(mut input) = MidiInput::new("Rustbeat") else {
+                continue;
+            };
+            input.ignore(Ignore::All);
+            let (audio, ui) = (audio_tx.clone(), self.events_tx.clone());
+            let (controls, overflow) = (self.controls_tx.clone(), self.controls.clone());
+            let connection = input.connect(
+                &port,
+                "rustbeat-in",
+                move |_, msg, _| {
+                    if let Some(message) = parse_message(msg) {
+                        let _ = audio.send(AudioCommand::MidiInput(message));
+                        if message.status & 0xf0 == 0xb0 {
+                            if let Err(crossbeam_channel::TrySendError::Full(message)) =
+                                controls.try_send(message)
+                            {
+                                let _ = overflow.try_recv();
+                                let _ = controls.try_send(message);
+                            }
+                        }
+                        if let Some(n) = parse_midi(msg) {
+                            let _ = ui.send(n);
+                        }
+                    }
+                },
+                (),
+            );
+            if let Ok(c) = connection {
+                self.connections.push(c);
+                self.ports.push(name);
+            }
+        }
+    }
+}
+
+pub fn spanish_device_name(name: &str) -> String {
+    match name {
+        "Default Audio Device" => "Dispositivo de audio predeterminado".into(),
+        other => other.into(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordingRoute {
+    pub mixer_track: usize,
+    pub left: usize,
+    pub right: Option<usize>,
+}
+
+/// Resolución de la onda en directo
+pub const PEAK_FRAMES: usize = 512;
+
+struct CaptureBlock {
+    start_frame: usize,
+    samples: Vec<f32>,
+}
+
+pub struct Recorder {
+    _stream: cpal::Stream,
+    collector: std::thread::JoinHandle<Vec<f32>>,
+    first_capture: std::sync::Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    /// Pico (bits de f32) del último bloque capturado, para el medidor de la barra superior
+    level: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Pico por cada `PEAK_FRAMES` muestras grabadas, para dibujar la onda en directo
+    peaks: std::sync::Arc<parking_lot::Mutex<Vec<f32>>>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub device_name: String,
+}
+
+impl Recorder {
+    #[cfg(test)]
+    pub fn start() -> Result<Self, String> {
+        Self::start_with_monitor(None, true)
+    }
+
+    pub fn start_with_monitor(
+        monitor: Option<crate::monitor::MonitorSend>,
+        capture: bool,
+    ) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let settings = crate::audio_settings::Settings::load();
+        let device = if let Some(name) = &settings.input_device {
+            crate::audio_settings::find_device(true, name)
+                .ok_or_else(|| format!("La entrada seleccionada no está disponible: {name}"))?
+        } else {
+            host.default_input_device()
+                .ok_or("No hay ninguna entrada de audio")?
+        };
+        let device_name = device
+            .description()
+            .map(|d| spanish_device_name(d.name()))
+            .unwrap_or_else(|_| "Entrada predeterminada".into());
+        let supported = device.default_input_config().map_err(|e| e.to_string())?;
+        let format = supported.sample_format();
+        let sample_rate = supported.sample_rate();
+        let channels = supported.channels() as usize;
+        if channels == 0 {
+            return Err("La entrada no tiene canales".into());
+        }
+        let config: cpal::StreamConfig = supported.into();
+        let (tx, blocks) = crossbeam_channel::bounded::<CaptureBlock>(64);
+        let (free_tx, free) = crossbeam_channel::bounded(64);
+        for _ in 0..64 {
+            free_tx
+                .send(Vec::with_capacity(CAPTURE_FRAMES * channels))
+                .map_err(|e| e.to_string())?;
+        }
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first_capture = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let stream = match format {
+            SampleFormat::F32 => input_stream::<f32>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::F64 => input_stream::<f64>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::I8 => input_stream::<i8>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::I16 => input_stream::<i16>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::I24 => input_stream::<cpal::I24>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::I32 => input_stream::<i32>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::I64 => input_stream::<i64>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::U8 => input_stream::<u8>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::U16 => input_stream::<u16>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::U24 => input_stream::<cpal::U24>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::U32 => input_stream::<u32>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            SampleFormat::U64 => input_stream::<u64>(
+                &device,
+                config,
+                tx,
+                free,
+                dropped.clone(),
+                total.clone(),
+                monitor.clone(),
+                capture,
+                first_capture.clone(),
+            ),
+            other => return Err(format!("Formato de entrada no compatible: {other}")),
+        }?;
+        let level = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let level_writer = level.clone();
+        let peaks = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<f32>::new()));
+        let peaks_writer = peaks.clone();
+        let collector = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            while let Ok(block) = blocks.recv() {
+                let peak = block.samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                level_writer.store(peak.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                {
+                    let mut out = peaks_writer.lock();
+                    for (n, frame) in block.samples.chunks(channels).enumerate() {
+                        let bucket = (block.start_frame + n) / PEAK_FRAMES;
+                        if out.len() <= bucket {
+                            out.resize(bucket + 1, 0.0);
+                        }
+                        let v = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                        out[bucket] = out[bucket].max(v);
+                    }
+                }
+                // Si la máquina se saturó, conserva el tiempo de la toma rellenando el hueco.
+                let expected = block.start_frame * channels;
+                if captured.len() < expected {
+                    captured.resize(expected, 0.0);
+                }
+                captured.extend_from_slice(&block.samples);
+                let _ = free_tx.try_send(block.samples);
+            }
+            captured
+        });
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self {
+            _stream: stream,
+            collector,
+            first_capture,
+            level,
+            peaks,
+            dropped,
+            total,
+            sample_rate,
+            channels,
+            device_name,
+        })
+    }
+
+    pub fn peaks(&self) -> std::sync::Arc<parking_lot::Mutex<Vec<f32>>> {
+        self.peaks.clone()
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn first_capture_time(&self) -> Option<std::time::Instant> {
+        *self.first_capture.lock()
+    }
+
+    pub fn validate_routes(&self, routes: &[RecordingRoute]) -> Result<(), String> {
+        for route in routes {
+            if route.left >= self.channels || route.right.is_some_and(|r| r >= self.channels) {
+                return Err(format!(
+                    "La pista {} pide una entrada inexistente; el dispositivo tiene {} canales",
+                    route.mixer_track, self.channels
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn finish(self, name: String) -> Result<SampleBuffer, String> {
+        let route = RecordingRoute {
+            mixer_track: 0,
+            left: 0,
+            right: (self.channels > 1).then_some(1),
+        };
+        let (mut tracks, _) = self.finish_tracks(name, &[route])?;
+        Ok(tracks.remove(0).1)
+    }
+
+    pub fn finish_tracks(
+        self,
+        name: String,
+        routes: &[RecordingRoute],
+    ) -> Result<(Vec<(usize, SampleBuffer)>, u64), String> {
+        self.validate_routes(routes)?;
+        let Self {
+            _stream,
+            collector,
+            dropped,
+            total,
+            sample_rate,
+            channels,
+            ..
+        } = self;
+        drop(_stream);
+        let mut captured = collector
+            .join()
+            .map_err(|_| "El hilo de grabación terminó inesperadamente".to_string())?;
+        let frames = total.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        captured.resize(frames * channels, 0.0);
+        if captured.is_empty() {
+            return Err("No se ha recibido audio de la entrada".into());
+        }
+        let tracks = split_recording(&captured, channels, sample_rate, &name, routes)?;
+        Ok((tracks, dropped.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
+pub fn split_recording(
+    data: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    name: &str,
+    routes: &[RecordingRoute],
+) -> Result<Vec<(usize, SampleBuffer)>, String> {
+    if channels == 0 || data.len() % channels != 0 {
+        return Err("Datos de grabación incompletos".into());
+    }
+    let mut tracks = Vec::with_capacity(routes.len());
+    for route in routes {
+        if route.left >= channels || route.right.is_some_and(|r| r >= channels) {
+            return Err("Canal de entrada fuera de rango".into());
+        }
+        let mut left = Vec::with_capacity(data.len() / channels);
+        let mut right = Vec::with_capacity(data.len() / channels);
+        for frame in data.chunks_exact(channels) {
+            left.push(frame[route.left]);
+            right.push(frame[route.right.unwrap_or(route.left)]);
+        }
+        tracks.push((
+            route.mixer_track,
+            SampleBuffer {
+                name: format!("{name}_pista_{:02}", route.mixer_track),
+                sample_rate,
+                left,
+                right,
+            },
+        ));
+    }
+    Ok(tracks)
+}
+
+const CAPTURE_FRAMES: usize = 2048;
+
+fn input_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    tx: Sender<CaptureBlock>,
+    free: Receiver<Vec<f32>>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    monitor: Option<crate::monitor::MonitorSend>,
+    capture: bool,
+    first_capture: std::sync::Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = config.channels as usize;
+    let input_rate = config.sample_rate;
+    let mut cursor = 0usize;
+    let mut stamped = false;
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                if capture && !stamped && !data.is_empty() {
+                    let stamp = info.timestamp();
+                    if let Some(delay) = stamp.callback.checked_duration_since(stamp.capture) {
+                        let elapsed =
+                            std::time::Duration::from_secs_f64(cursor as f64 / input_rate as f64);
+                        if let Some(time) = std::time::Instant::now().checked_sub(delay + elapsed) {
+                            if let Some(mut slot) = first_capture.try_lock() {
+                                *slot = Some(time);
+                                stamped = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(monitor) = &monitor {
+                    for source in data.chunks_exact(channels) {
+                        let mut frame = crate::monitor::InputFrame {
+                            samples: [0.0; 64],
+                            channels: channels.min(64),
+                            sample_rate: input_rate,
+                        };
+                        for (dst, sample) in frame.samples.iter_mut().zip(source) {
+                            *dst = sample.to_sample::<f32>();
+                        }
+                        monitor.send(frame);
+                    }
+                }
+                if !capture {
+                    return;
+                }
+                for chunk in data.chunks(CAPTURE_FRAMES * channels) {
+                    let frames = chunk.len() / channels;
+                    if let Ok(mut samples) = free.try_recv() {
+                        samples.clear();
+                        samples.extend(chunk.iter().map(|v| v.to_sample::<f32>()));
+                        if tx
+                            .try_send(CaptureBlock {
+                                start_frame: cursor,
+                                samples,
+                            })
+                            .is_err()
+                        {
+                            dropped.fetch_add(frames as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else {
+                        dropped.fetch_add(frames as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    cursor += frames;
+                }
+                total.store(cursor as u64, std::sync::atomic::Ordering::Relaxed);
+            },
+            |error| eprintln!("Error en la entrada de audio: {error}"),
+            None,
+        )
+        .map_err(|e| e.to_string())
+}

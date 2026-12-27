@@ -1,0 +1,614 @@
+use crate::audio::{AudioCommand, AudioCore};
+use crate::input::{MidiMessage, parse_message};
+use crate::model::ProjectState;
+
+fn send(core: &mut AudioCore, bytes: &[u8]) {
+    core.handle_command(AudioCommand::MidiInput(parse_message(bytes).unwrap()));
+}
+fn render(core: &mut AudioCore, frames: usize) -> f32 {
+    let mut l = vec![0.0; frames];
+    let mut r = l.clone();
+    core.render_block(&mut l, &mut r);
+    (l.iter().map(|v| v * v).sum::<f32>() / frames as f32).sqrt()
+}
+fn synth() -> (AudioCore, String) {
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    let id = p.add_channel_synth("3xOsc Sub");
+    p.selected_channel_id = id.clone();
+    (AudioCore::new(44100.0, p), id)
+}
+
+#[test]
+fn midi_parser_validates_lengths_channels_and_data() {
+    assert_eq!(
+        parse_message(&[0xc5, 17]),
+        Some(MidiMessage {
+            status: 0xc5,
+            data1: 17,
+            data2: 0
+        })
+    );
+    for invalid in [
+        &[][..],
+        &[0x90],
+        &[0x90, 60],
+        &[0x90, 128, 64],
+        &[0x90, 60, 255],
+        &[0xf8],
+        &[60, 100],
+    ] {
+        assert_eq!(parse_message(invalid), None, "{invalid:?}");
+    }
+}
+
+#[test]
+fn sustain_holds_released_notes_and_releases_when_pedal_lifts() {
+    let (mut core, _) = synth();
+    send(&mut core, &[0x90, 60, 100]);
+    assert!(render(&mut core, 4096) > 0.01);
+    send(&mut core, &[0xb0, 64, 127]);
+    send(&mut core, &[0x80, 60, 0]);
+    assert!(
+        render(&mut core, 44100) > 0.01,
+        "el pedal debe mantener la nota"
+    );
+    send(&mut core, &[0xb0, 64, 0]);
+    render(&mut core, 44100);
+    assert!(
+        render(&mut core, 4096) < 1e-6,
+        "soltar el pedal debe terminar la nota"
+    );
+}
+
+#[test]
+fn releasing_a_note_targets_its_original_channel_after_selection_changes() {
+    let (mut core, first) = synth();
+    send(&mut core, &[0x90, 60, 100]);
+    let second = core.project.add_channel_synth("3xOsc Sub");
+    core.project.selected_channel_id = second.clone();
+    send(&mut core, &[0x91, 60, 100]);
+    send(&mut core, &[0x80, 60, 0]);
+    render(&mut core, 44100);
+    assert!(!core.synth_voices.iter().any(|v| v.channel_id == first));
+    assert!(core.synth_voices.iter().any(|v| v.channel_id == second));
+    send(&mut core, &[0x81, 60, 0]);
+    render(&mut core, 44100);
+    assert!(core.synth_voices.is_empty());
+}
+
+#[test]
+fn master_transposition_does_not_leave_live_notes_hanging() {
+    let (mut core, _) = synth();
+    core.project.master_pitch = 12.0;
+    send(&mut core, &[0x90, 60, 100]);
+    assert_eq!(core.synth_voices[0].note, 72);
+    core.project.master_pitch = -12.0;
+    send(&mut core, &[0x80, 60, 0]);
+    render(&mut core, 44100);
+    assert!(core.synth_voices.is_empty());
+}
+
+#[test]
+fn pitch_bend_is_centered_and_retained_for_new_notes() {
+    let (mut core, _) = synth();
+    send(&mut core, &[0xe0, 127, 127]);
+    send(&mut core, &[0x90, 60, 100]);
+    assert_eq!(core.synth_voices[0].midi_bend, 2.0);
+    send(&mut core, &[0xe0, 0, 0]);
+    assert_eq!(core.synth_voices[0].midi_bend, -2.0);
+    send(&mut core, &[0xe0, 0, 64]);
+    assert_eq!(core.synth_voices[0].midi_bend, 0.0);
+}
+
+#[test]
+fn stop_clears_sustain_and_releases_audio() {
+    let (mut core, _) = synth();
+    send(&mut core, &[0x90, 60, 100]);
+    send(&mut core, &[0xb0, 64, 127]);
+    send(&mut core, &[0x80, 60, 0]);
+    core.handle_command(AudioCommand::Stop);
+    render(&mut core, 44100);
+    assert!(render(&mut core, 4096) < 1e-6);
+    send(&mut core, &[0x90, 60, 100]);
+    send(&mut core, &[0x80, 60, 0]);
+    render(&mut core, 44100);
+    assert!(
+        core.synth_voices.is_empty(),
+        "el pedal no debe seguir activo tras detener"
+    );
+}
+
+#[test]
+fn multitrack_recording_keeps_physical_inputs_separate_and_in_sync() {
+    use crate::input::{RecordingRoute, split_recording};
+    let interleaved = [1.0, 10.0, 100.0, 1000.0, 2.0, 20.0, 200.0, 2000.0];
+    let routes = [
+        RecordingRoute {
+            mixer_track: 7,
+            left: 0,
+            right: None,
+        },
+        RecordingRoute {
+            mixer_track: 2,
+            left: 2,
+            right: Some(3),
+        },
+    ];
+    let tracks = split_recording(&interleaved, 4, 48000, "Toma", &routes).unwrap();
+    assert_eq!(tracks[0].0, 7);
+    assert_eq!(tracks[1].0, 2);
+    assert_eq!(tracks[0].1.left, vec![1.0, 2.0]);
+    assert_eq!(tracks[0].1.right, vec![1.0, 2.0]);
+    assert_eq!(tracks[1].1.left, vec![100.0, 200.0]);
+    assert_eq!(tracks[1].1.right, vec![1000.0, 2000.0]);
+    assert_eq!(tracks[0].1.sample_rate, 48000);
+    assert!(split_recording(&interleaved, 3, 48000, "Toma", &routes).is_err());
+    assert!(split_recording(&interleaved, 0, 48000, "Toma", &routes).is_err());
+}
+
+#[test]
+fn recording_offset_in_milliseconds_respects_tempo_automation() {
+    use crate::model::{AutoTarget, ClipKind};
+    let mut p = ProjectState::new_empty();
+    p.bpm = 120.0;
+    assert!((p.shift_step_seconds(16.0, -0.5) - 12.0).abs() < 0.001);
+    p.add_automation_clip(AutoTarget::Tempo, 0.0);
+    if let ClipKind::Automation { points, .. } = &mut p.playlist_clips.last_mut().unwrap().kind {
+        *points = vec![(0.0, 0.2), (32.0, 0.8)];
+    }
+    let advanced = p.shift_step_seconds(8.0, 0.5);
+    assert!(advanced > 8.0);
+    assert!((p.shift_step_seconds(advanced, -0.5) - 8.0).abs() < 0.005);
+}
+
+#[test]
+fn a_linked_channel_fader_changes_a_sustained_voice_without_retriggering() {
+    use crate::model::AutoTarget;
+    let (mut core, id) = synth();
+    core.project.bind_midi(0, 7, AutoTarget::ChannelVolume(id));
+    send(&mut core, &[0x90, 60, 100]);
+    assert!(render(&mut core, 4096) > 0.01);
+    send(&mut core, &[0xb0, 7, 0]);
+    assert!(render(&mut core, 512) < 1e-6);
+    assert_eq!(core.synth_voices.len(), 1);
+    send(&mut core, &[0xb0, 7, 127]);
+    assert!(render(&mut core, 4096) > 0.01);
+}
+
+#[test]
+fn input_monitoring_uses_selected_physical_channels_and_the_insert_effects() {
+    use crate::model::{EffectType, MixerEffect};
+    use crate::monitor::{InputFrame, bridge};
+    let p = ProjectState::new_empty();
+    let mut p = p;
+    p.metronome_enabled = false;
+    p.mixer_tracks[4].input_monitor = true;
+    p.mixer_tracks[4].record_input = Some(1);
+    p.mixer_tracks[4].record_stereo = true;
+    let run = |project: ProjectState| {
+        let (feed, reader) = bridge();
+        let mut frame = InputFrame {
+            samples: [0.0; 64],
+            channels: 3,
+            sample_rate: 44100,
+        };
+        frame.samples[1] = 0.1;
+        frame.samples[2] = -0.2;
+        for _ in 0..1024 {
+            feed.send(frame);
+        }
+        let mut core = AudioCore::new(44100.0, project);
+        core.handle_command(AudioCommand::SetMonitor(Some(Box::new(reader))));
+        let mut l = vec![0.0; 512];
+        let mut r = l.clone();
+        core.render_block(&mut l, &mut r);
+        assert!(l.iter().all(|v| *v > 0.0));
+        assert!(r.iter().all(|v| *v < 0.0));
+        core.handle_command(AudioCommand::SetMonitor(None));
+        render(&mut core, 4096);
+        assert!(render(&mut core, 512) < 1e-6);
+        l
+    };
+    let dry = run(p.clone());
+    let mut fx = MixerEffect::new(770, EffectType::Overdrive);
+    fx.p1 = 0.95;
+    p.mixer_tracks[4].effects.push(fx);
+    let wet = run(p);
+    assert!(dry.iter().zip(wet).any(|(a, b)| (a - b).abs() > 0.01));
+}
+
+/// Solo se ejecuta con el dispositivo virtual configurado por scripts/test-virtual-audio.sh.
+#[test]
+#[ignore]
+fn virtual_input_stream_monitors_without_recording_or_opening_a_second_device() {
+    assert_eq!(std::env::var("FLRS_VIRTUAL_INPUT").as_deref(), Ok("1"));
+    let (feed, reader) = crate::monitor::bridge();
+    let input = crate::input::Recorder::start_with_monitor(Some(feed), false).unwrap();
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    p.mixer_tracks[1].input_monitor = true;
+    p.mixer_tracks[1].record_input = Some(0);
+    let mut core = AudioCore::new(44100.0, p);
+    core.handle_command(AudioCommand::SetMonitor(Some(Box::new(reader))));
+    let mut l = [0.0; 512];
+    let mut r = l;
+    let mut total = 0.0;
+    let mut count = 0;
+    let period = std::time::Duration::from_secs_f64(512.0 / 44100.0);
+    let mut deadline = std::time::Instant::now();
+    for _ in 0..150 {
+        core.render_block(&mut l, &mut r);
+        total += l.iter().map(|x| x * x).sum::<f32>();
+        count += l.len();
+        deadline += period;
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
+    let rms = (total / count as f32).sqrt();
+    println!("Monitor virtual RMS: {rms}");
+    assert!(rms > 0.02);
+    assert!(
+        input.finish("Solo_monitor".into()).is_err(),
+        "Escuchar no debe acumular una toma"
+    );
+    core.handle_command(AudioCommand::SetMonitor(None));
+    assert!(render(&mut core, 512) < 1e-6);
+}
+
+#[test]
+fn native_filter_midi_and_fine_master_tuning_update_the_playing_instrument() {
+    use crate::model::{AutoTarget, ChannelInstrument};
+    use crate::native_params::Parameter;
+    let (mut core, id) = synth();
+    core.project.bind_midi(
+        0,
+        74,
+        AutoTarget::NativeParam {
+            channel_id: id.clone(),
+            parameter: Parameter::SynthCutoff,
+        },
+    );
+    send(&mut core, &[0x90, 60, 100]);
+    render(&mut core, 512);
+    send(&mut core, &[0xb0, 74, 127]);
+    core.project.master_pitch = 0.25;
+    render(&mut core, 64);
+    assert_eq!(core.synth_voices.len(), 1);
+    assert_eq!(core.synth_voices[0].params.filter_cutoff, 16000.0);
+    assert_eq!(
+        core.synth_voices[0].note as f32 + core.synth_voices[0].master_fine,
+        60.25
+    );
+    let ChannelInstrument::Synth(params) = &core
+        .project
+        .channels
+        .iter()
+        .find(|c| c.id == id)
+        .unwrap()
+        .instrument
+    else {
+        panic!()
+    };
+    assert_eq!(params.filter_cutoff, 16000.0);
+}
+
+#[test]
+fn equalizer_bands_and_send_levels_can_be_automated_and_linked() {
+    use crate::eq::EqParameter;
+    use crate::model::{AutoTarget, EffectType, MixerEffect};
+    let mut p = ProjectState::new_empty();
+    p.mixer_tracks[1]
+        .effects
+        .push(MixerEffect::new(880, EffectType::ParamEq));
+    let target = AutoTarget::EqBand {
+        track: 1,
+        fx_id: 880,
+        band: 3,
+        parameter: EqParameter::Gain,
+    };
+    p.bind_midi(3, 10, target.clone());
+    p.apply_midi_cc(3, 10, 127);
+    assert_eq!(p.mixer_tracks[1].effects[0].bands[3].gain_db, 18.0);
+    p.add_automation_clip(target, 0.0);
+    p.mixer_tracks[7].sends.push((1, 0.5));
+    p.automation_write(&AutoTarget::SendLevel { from: 7, to: 1 }, 0.25);
+    assert_eq!(p.mixer_tracks[7].sends[0].1, 0.25);
+    let copy: ProjectState = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(copy.midi_bindings, p.midi_bindings);
+}
+
+#[test]
+#[ignore]
+#[cfg(unix)]
+fn virtual_midi_link_reaches_the_audio_engine_and_controller_event_queue() {
+    use crate::model::AutoTarget;
+    use midir::os::unix::VirtualOutput;
+    let mut output = midir::MidiOutput::new("FLRS isolated MIDI test")
+        .unwrap()
+        .create_virtual("FLRS test source")
+        .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let hub = crate::input::MidiHub::new(tx);
+    let expected = crate::input::MidiMessage {
+        status: 0xbd,
+        data1: 119,
+        data2: 101,
+    };
+    output
+        .send(&[expected.status, expected.data1, expected.data2])
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut received = false;
+    while std::time::Instant::now() < deadline {
+        if hub
+            .controls
+            .recv_timeout(std::time::Duration::from_millis(100))
+            == Ok(expected)
+        {
+            received = true;
+            break;
+        }
+    }
+    assert!(received, "el evento MIDI debe llegar a la interfaz");
+    let mut p = ProjectState::new_empty();
+    p.bind_midi(13, 119, AutoTarget::MasterVolume);
+    let mut core = AudioCore::new(44100.0, p);
+    let message = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    core.handle_command(message);
+    assert!((core.project.master_volume - 101.0 / 127.0 * 1.25).abs() < 1e-6);
+}
+
+#[test]
+#[ignore]
+fn virtual_app_monitor_record_transition_preserves_takes_and_releases_the_input() {
+    assert_eq!(std::env::var("FLRS_VIRTUAL_INPUT").as_deref(), Ok("1"));
+    let settings = crate::audio_settings::Settings::load();
+    assert_eq!(
+        settings.input_device.as_deref(),
+        Some("FLRS virtual capture test")
+    );
+    assert_eq!(
+        settings.output_device.as_deref(),
+        Some("FLRS virtual playback test")
+    );
+    assert!(settings.recording_directory.is_some());
+    let mut app = crate::FlRustStudioApp::start_session();
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    p.mixer_tracks[1].input_monitor = true;
+    p.mixer_tracks[1].record_input = Some(0);
+    app.replace_project(p, None);
+    app.sync_audio();
+    app.sync_monitor();
+    assert!(app.monitor_input.is_some());
+    assert!(app.recorder.is_none());
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    assert!(
+        app.audio.telemetry.peak(1).0 > 0.01,
+        "la entrada debe oírse en el inserto monitorizado"
+    );
+    app.start_audio_take();
+    assert!(app.monitor_input.is_none());
+    assert!(app.recorder.is_some());
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    let take = app.recorder.as_ref().unwrap();
+    assert!(
+        take.recorder.first_capture_time().is_some(),
+        "el controlador debe comunicar el instante de captura"
+    );
+    let marker = *app.audio.telemetry.recording_marker.lock();
+    assert!(
+        marker.is_some_and(|m| Some(m.token) == take.alignment_token),
+        "la salida debe marcar el inicio de esta toma"
+    );
+    app.finish_audio_take();
+    assert!(app.recorder.is_none());
+    assert_eq!(app.project.samples.len(), 1);
+    let sample = app.project.samples.values().next().unwrap();
+    assert!(sample.left.len() > sample.sample_rate as usize / 4);
+    assert!(sample.left.iter().any(|v| v.abs() > 0.02));
+    assert_eq!(
+        std::fs::read_dir(settings.recording_directory.unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    app.sync_monitor();
+    assert!(app.monitor_input.is_some());
+    app.project.mixer_tracks[1].input_monitor = false;
+    app.sync_monitor();
+    assert!(app.monitor_input.is_none());
+    assert!(app.monitor_feed.is_none());
+}
+
+fn voice_bend(core: &AudioCore, note: i32) -> f32 {
+    core.synth_voices.iter().find(|v| v.source_note == note).unwrap().midi_bend
+}
+fn rpn(core: &mut AudioCore, channel: u8, number: u8, msb: u8, lsb: u8) {
+    let status = 0xb0 | channel;
+    send(core, &[status, 101, 0]);
+    send(core, &[status, 100, number]);
+    send(core, &[status, 6, msb]);
+    send(core, &[status, 38, lsb]);
+}
+
+#[test]
+fn rpn_sets_the_pitch_bend_range_in_semitones_and_cents() {
+    let (mut core, _) = synth();
+    rpn(&mut core, 0, 0, 12, 50);
+    send(&mut core, &[0x90, 60, 100]);
+    send(&mut core, &[0xe0, 127, 127]);
+    assert!((voice_bend(&core, 60) - 12.5).abs() < 1e-4);
+    send(&mut core, &[0xe0, 0, 0]);
+    assert!((voice_bend(&core, 60) + 12.5).abs() < 1e-4);
+}
+
+#[test]
+fn mpe_bends_each_note_on_its_own_channel_and_the_manager_bends_all() {
+    let (mut core, _) = synth();
+    rpn(&mut core, 0, 6, 3, 0); // zona inferior con 3 canales miembro
+    send(&mut core, &[0x91, 60, 100]);
+    send(&mut core, &[0x92, 64, 100]);
+    send(&mut core, &[0xe1, 127, 127]); // el miembro 2 sube su nota al máximo (±48)
+    assert!((voice_bend(&core, 60) - 48.0).abs() < 1e-3);
+    assert_eq!(voice_bend(&core, 64), 0.0, "la otra nota no se mueve");
+    send(&mut core, &[0xe0, 127, 127]); // el maestro (±2) suma a todas
+    assert!((voice_bend(&core, 60) - 50.0).abs() < 1e-3);
+    assert!((voice_bend(&core, 64) - 2.0).abs() < 1e-3);
+    // un canal fuera de la zona sigue siendo normal: su bend mueve todo su instrumento
+    send(&mut core, &[0xe5, 0, 0]);
+    // apagar la zona devuelve el rango normal
+    rpn(&mut core, 0, 6, 0, 0);
+    send(&mut core, &[0x93, 67, 100]);
+    send(&mut core, &[0xe3, 127, 127]);
+    assert!((voice_bend(&core, 67) - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn mpe_sustain_on_the_manager_holds_member_notes() {
+    let (mut core, _) = synth();
+    rpn(&mut core, 0, 6, 2, 0);
+    send(&mut core, &[0x91, 60, 100]);
+    assert!(render(&mut core, 4096) > 0.01);
+    send(&mut core, &[0xb0, 64, 127]);
+    send(&mut core, &[0x81, 60, 0]);
+    assert!(render(&mut core, 44100) > 0.01, "el pedal del maestro mantiene la nota del miembro");
+    send(&mut core, &[0xb0, 64, 0]);
+    render(&mut core, 44100);
+    assert!(render(&mut core, 4096) < 1e-6);
+}
+
+#[test]
+fn a_track_can_go_straight_to_a_device_pair_and_export_still_mixes_it_into_the_master() {
+    let make = || {
+        let mut p = ProjectState::new_empty();
+        p.metronome_enabled = false;
+        let id = p.add_channel_synth("3xOsc Sub");
+        p.selected_channel_id = id.clone();
+        p.channels.iter_mut().find(|c| c.id == id).unwrap().mixer_track = 3;
+        p.mixer_tracks[3].output_pair = Some(2);
+        AudioCore::new(44100.0, p)
+    };
+    let energy = |v: &[f32]| (v.iter().map(|s| s * s).sum::<f32>() / v.len() as f32).sqrt();
+    // tocando por el dispositivo: el sonido sale por el par 5-6 y no por el Maestro
+    let mut live = make();
+    live.enable_direct_outputs(2048, 8);
+    send(&mut live, &[0x90, 60, 100]);
+    let (mut l, mut r) = (vec![0.0; 2048], vec![0.0; 2048]);
+    let mut direct = 0.0;
+    for _ in 0..8 {
+        live.render_block(&mut l, &mut r);
+    }
+    live.render_block(&mut l, &mut r);
+    assert!(energy(&l) < 1e-6, "el Maestro no debe oír la pista con salida directa");
+    assert!(live.direct_used[2]);
+    direct += energy(&live.direct_out[2][0]);
+    assert!(direct > 0.01, "la salida directa lleva el sonido");
+    assert!(!live.direct_used[0] && !live.direct_used[1]);
+    // en un dispositivo sin ese par la pista vuelve al Maestro
+    let mut small = make();
+    small.enable_direct_outputs(2048, 4);
+    send(&mut small, &[0x90, 60, 100]);
+    for _ in 0..8 {
+        small.render_block(&mut l, &mut r);
+    }
+    assert!(energy(&l) > 0.01 && !small.direct_used[2]);
+    // exportando (sin salidas directas) la pista suena en el Maestro
+    let mut offline = make();
+    send(&mut offline, &[0x90, 60, 100]);
+    for _ in 0..8 {
+        offline.render_block(&mut l, &mut r);
+    }
+    assert!(energy(&l) > 0.01);
+}
+
+#[test]
+fn mpe_bends_while_playing_are_reported_for_recording() {
+    let (mut core, _) = synth();
+    rpn(&mut core, 0, 6, 3, 0);
+    send(&mut core, &[0xe1, 0, 0]); // bend previo a la nota: no hay nota viva, no se informa
+    core.handle_command(AudioCommand::Play);
+    send(&mut core, &[0x91, 60, 100]);
+    send(&mut core, &[0xe1, 127, 127]);
+    let events = std::mem::take(&mut core.pending_expression);
+    assert!(events.iter().any(|e| e.0 == 60 && e.1 == 0 && (e.2 - 48.0).abs() < 1e-3), "{events:?}");
+}
+
+#[test]
+fn a_recorded_bend_curve_moves_the_note_when_the_pattern_plays() {
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    p.bpm = 120.0;
+    let id = p.add_channel_synth("3xOsc Sub");
+    let data = p.active_pattern_mut().unwrap().channels.get_mut(&id).unwrap();
+    data.notes.push(crate::model::NoteEvent {
+        id: 77,
+        pitch: 60,
+        start_step: 0.0,
+        duration_steps: 8.0,
+        velocity: 1.0,
+        pan: 0.0,
+        slide: false,
+    });
+    data.bend.insert(77, vec![(0.0, 0.0), (2.0, 12.0)]);
+    let mut core = AudioCore::new(44100.0, p);
+    core.handle_command(AudioCommand::Play);
+    render(&mut core, 64);
+    assert!(core.synth_voices.iter().any(|v| v.note_id == Some(77)));
+    for _ in 0..90 {
+        render(&mut core, 64); // ~1 paso (5512 muestras a 120 bpm)
+    }
+    let mid = core.synth_voices.iter().find(|v| v.note_id == Some(77)).unwrap().midi_bend;
+    assert!(mid > 3.0 && mid < 9.0, "a mitad de curva: {mid}");
+}
+
+#[test]
+fn bend_curves_interpolate_and_thin_dense_points() {
+    use crate::audio::bend_at;
+    let c = [(0.0, 0.0), (2.0, 4.0)];
+    assert_eq!(bend_at(&c, -1.0), 0.0);
+    assert!((bend_at(&c, 1.0) - 2.0).abs() < 1e-6);
+    assert_eq!(bend_at(&c, 9.0), 4.0);
+    assert_eq!(bend_at(&[], 1.0), 0.0);
+    // 100 puntos en un paso se reducen; el último valor se conserva; empieza en 0 si el primero llega tarde
+    let dense: Vec<(f32, f32)> = (0..100).map(|i| (4.0 + i as f32 * 0.01, i as f32)).collect();
+    let curve = crate::ui::toolbar::bend_curve(&dense, 3.0, 16.0);
+    assert_eq!(curve[0], (0.0, 0.0));
+    assert!(curve.len() < 20);
+    assert_eq!(curve.last().unwrap().1, 99.0);
+    // pasar de la vuelta del patrón
+    let wrapped = crate::ui::toolbar::bend_curve(&[(1.0, 5.0)], 15.0, 16.0);
+    assert!((wrapped.last().unwrap().0 - 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn mpe_pressure_and_slide_while_playing_are_reported_for_recording() {
+    let (mut core, _) = synth();
+    rpn(&mut core, 0, 6, 3, 0);
+    core.handle_command(AudioCommand::Play);
+    send(&mut core, &[0x91, 60, 100]);
+    send(&mut core, &[0xd1, 127]); // presión de canal del miembro
+    send(&mut core, &[0xb1, 74, 64]); // slide
+    let events = std::mem::take(&mut core.pending_expression);
+    assert!(events.iter().any(|e| e.0 == 60 && e.1 == crate::instrument::EXPR_PRESSURE && e.2 > 0.99), "{events:?}");
+    assert!(events.iter().any(|e| e.0 == 60 && e.1 == crate::instrument::EXPR_BRIGHTNESS && (e.2 - 0.504).abs() < 0.01), "{events:?}");
+}
+
+#[test]
+fn the_built_in_insert_eq_boosts_and_cuts_the_sound_of_its_insert() {
+    let energy_with = |low_db: f32| {
+        let mut p = ProjectState::new_empty();
+        p.metronome_enabled = false;
+        let id = p.add_channel_synth("3xOsc Sub");
+        p.selected_channel_id = id.clone();
+        let track = p.channels.iter().find(|c| c.id == id).unwrap().mixer_track;
+        p.mixer_tracks[track].eq_bands[0].gain_db = low_db; // graves
+        let mut core = AudioCore::new(44100.0, p);
+        send(&mut core, &[0x90, 36, 100]); // nota grave
+        render(&mut core, 8192);
+        render(&mut core, 8192)
+    };
+    let flat = energy_with(0.0);
+    assert!(energy_with(12.0) > flat * 1.5, "subir los graves sube el nivel");
+    assert!(energy_with(-12.0) < flat * 0.7, "bajarlos lo baja");
+}

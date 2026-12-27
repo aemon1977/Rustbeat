@@ -1,0 +1,31 @@
+Rustbeat - Windows x86-64
+================================
+
+1. Extrae el ZIP completo.
+2. Ejecuta rustbeat.exe.
+3. Para plugins, instala CLAP o VST3 para Windows x86-64. No se admiten binarios
+   de plugins compilados para Linux.
+4. Puedes definir CLAP_PATH o VST3_PATH antes de iniciar para carpetas propias.
+5. ffmpeg.exe es opcional y solo es necesario para MP3, FLAC y OGG.
+
+Compatibilidad FLP
+------------------
+El menú ARCHIVO puede abrir y guardar directamente proyectos .flp. Los eventos
+desconocidos se conservan byte a byte. Se puede editar tempo, nombres, Mixer,
+notas existentes, clips existentes y puntos de automatización existentes.
+
+Para no perder estructura propietaria, el programa rechaza guardar como .flp
+cambios estructurales aún no representables (añadir o quitar notas, clips,
+plugins o puntos de automatización). En ese caso, guarda una copia .flrs.
+
+Prueba recomendada
+-----------------
+- Abre un .flp de FL Studio 25.2.
+- Reproduce y exporta.
+- Guarda una copia nueva.
+- Vuelve a abrir la copia tanto aquí como en FL Studio.
+- Comprueba plugins, samples, tempo, nombres, Mixer y automatización.
+
+Los instrumentos y efectos exclusivos de FL Studio no se incluyen y no hay
+garantía de equivalencia sonora si no están disponibles para Windows mediante
+CLAP o VST3.

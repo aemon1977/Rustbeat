@@ -1,0 +1,15 @@
+# Plugin CLAP mínimo (ganancia 0,5) solo para comprobar el aislamiento en Windows y Linux sin plugins reales.
+# Compilar: cd tools/testclap && cargo build --release [--target x86_64-pc-windows-gnu]
+[package]
+name = "testclap"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+clap-sys = "0.5.0"
+
+[workspace]
