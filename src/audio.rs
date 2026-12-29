@@ -2031,10 +2031,10 @@ impl AudioEngineHandle {
 
         let (tx, rx) = unbounded::<AudioCommand>();
         let running = Arc::new(AtomicBool::new(true));
-        let host = cpal::default_host();
         let settings = crate::audio_settings::Settings::load();
+        let host = crate::audio_settings::preferred_host(&settings);
         let device = if let Some(name) = &settings.output_device {
-            crate::audio_settings::find_device(false, name)
+            crate::audio_settings::find_device(false, name, &settings)
         } else {
             host.default_output_device()
         };
@@ -2055,8 +2055,10 @@ impl AudioEngineHandle {
                     if let Some(frames) = settings.buffer_frames {
                         cfg.buffer_size = cpal::BufferSize::Fixed(frames);
                     }
-                    let telemetry =
-                        Arc::new(AudioTelemetry::new(format!("{dev_name} ({sr:.0} Hz)")));
+                    let telemetry = Arc::new(AudioTelemetry::new(format!(
+                        "{dev_name} ({sr:.0} Hz, {})",
+                        host.id().name()
+                    )));
                     let stream_res = match format {
                         cpal::SampleFormat::F32 => output_stream::<f32>(
                             &dev,

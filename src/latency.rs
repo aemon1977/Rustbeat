@@ -127,17 +127,17 @@ where
 /// Mide la latencia y, si el búfer de entrada pedido no lo admitió este dispositivo (se usó el
 /// tamaño por defecto en su lugar), lo avisa junto al resultado en vez de callarlo.
 pub fn measure(settings: &Settings) -> Result<(f32, Option<String>), String> {
-    let host = cpal::default_host();
+    let host = crate::audio_settings::preferred_host(settings);
     let out_dev = settings
         .output_device
         .as_deref()
-        .and_then(|l| crate::audio_settings::find_device(false, l))
+        .and_then(|l| crate::audio_settings::find_device(false, l, settings))
         .or_else(|| host.default_output_device())
         .ok_or("No hay dispositivo de salida")?;
     let in_dev = settings
         .input_device
         .as_deref()
-        .and_then(|l| crate::audio_settings::find_device(true, l))
+        .and_then(|l| crate::audio_settings::find_device(true, l, settings))
         .or_else(|| host.default_input_device())
         .ok_or("No hay dispositivo de entrada (en Escritorio remoto Windows no los ofrece)")?;
 
@@ -158,10 +158,22 @@ pub fn measure(settings: &Settings) -> Result<(f32, Option<String>), String> {
     let in_rate = in_stream_cfg.sample_rate;
 
     let shared = Arc::new(Shared { emitted: Mutex::new(None), first_input: Mutex::new(None), recorded: Mutex::new(Vec::new()) });
+    // Misma lista de formatos que input.rs/audio.rs: un driver ASIO real suele entregar I32 o
+    // I24, no solo F32/I16, y sin esto "Medir latencia" fallaba con casi cualquier interfaz ASIO.
     let build_input = |cfg: cpal::StreamConfig| -> Result<cpal::Stream, String> {
         match in_format {
             cpal::SampleFormat::F32 => input_stream::<f32>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::F64 => input_stream::<f64>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::I8 => input_stream::<i8>(&in_dev, cfg, shared.clone()),
             cpal::SampleFormat::I16 => input_stream::<i16>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::I24 => input_stream::<cpal::I24>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::I32 => input_stream::<i32>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::I64 => input_stream::<i64>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::U8 => input_stream::<u8>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::U16 => input_stream::<u16>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::U24 => input_stream::<cpal::U24>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::U32 => input_stream::<u32>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::U64 => input_stream::<u64>(&in_dev, cfg, shared.clone()),
             other => Err(format!("Formato de entrada no admitido: {other:?}")),
         }
     };
@@ -180,7 +192,17 @@ pub fn measure(settings: &Settings) -> Result<(f32, Option<String>), String> {
     };
     let output = match out_format {
         cpal::SampleFormat::F32 => output_stream::<f32>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::F64 => output_stream::<f64>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::I8 => output_stream::<i8>(&out_dev, out_stream_cfg, shared.clone()),
         cpal::SampleFormat::I16 => output_stream::<i16>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::I24 => output_stream::<cpal::I24>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::I32 => output_stream::<i32>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::I64 => output_stream::<i64>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::U8 => output_stream::<u8>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::U16 => output_stream::<u16>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::U24 => output_stream::<cpal::U24>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::U32 => output_stream::<u32>(&out_dev, out_stream_cfg, shared.clone()),
+        cpal::SampleFormat::U64 => output_stream::<u64>(&out_dev, out_stream_cfg, shared.clone()),
         other => Err(format!("Formato de salida no admitido: {other:?}")),
     }?;
     input.play().map_err(|e| e.to_string())?;
