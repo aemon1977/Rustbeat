@@ -161,6 +161,43 @@ pub fn output_config(
         .ok_or_else(|| format!("El dispositivo no admite {rate} Hz con el búfer solicitado"))
 }
 
+/// Configuración de entrada acorde a los ajustes guardados. A diferencia de `output_config`, un
+/// búfer que el dispositivo no admita nunca hace fallar esto: sin entrada no hay grabación
+/// posible, así que se cae al tamaño por defecto y se devuelve un aviso para la interfaz.
+pub fn input_config(
+    device: &cpal::Device,
+    settings: &Settings,
+) -> Result<(cpal::SupportedStreamConfig, Option<String>), String> {
+    let default = device.default_input_config().map_err(|e| e.to_string())?;
+    let ranges = device.supported_input_configs().map_err(|e| e.to_string())?;
+    choose_input_config(default, ranges, settings)
+}
+
+/// Lógica de `input_config` separada del dispositivo real para poder probarla sin hardware.
+fn choose_input_config(
+    default: cpal::SupportedStreamConfig,
+    ranges: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
+    settings: &Settings,
+) -> Result<(cpal::SupportedStreamConfig, Option<String>), String> {
+    let config = match settings.sample_rate {
+        Some(rate) if rate != default.sample_rate() => ranges
+            .filter(|r| r.min_sample_rate() <= rate && rate <= r.max_sample_rate())
+            .min_by_key(|r| r.sample_format() != cpal::SampleFormat::F32)
+            .map(|r| r.with_sample_rate(rate))
+            .ok_or_else(|| format!("El dispositivo de entrada no admite {rate} Hz"))?,
+        _ => default,
+    };
+    let warning = match settings.buffer_frames {
+        Some(frames) if validate_buffer(Some(frames), config.buffer_size()).is_err() => {
+            Some(format!(
+                "El búfer de entrada pedido ({frames} muestras) no lo admite esta entrada; se usa el tamaño por defecto."
+            ))
+        }
+        _ => None,
+    };
+    Ok((config, warning))
+}
+
 fn validate_buffer(
     requested: Option<u32>,
     supported: &cpal::SupportedBufferSize,
@@ -206,8 +243,20 @@ pub struct Dialog {
     default_output: Option<String>,
     default_input: Option<String>,
     /// Medición de latencia en curso o su último resultado (ms)
-    measuring: Option<std::sync::mpsc::Receiver<Result<f32, String>>>,
-    measured: Option<Result<f32, String>>,
+    measuring: Option<std::sync::mpsc::Receiver<Result<(f32, Option<String>), String>>>,
+    measured: Option<Result<(f32, Option<String>), String>>,
+}
+
+/// Valores reales leídos del motor de audio en el instante de dibujar el diálogo (no estimados).
+pub struct LiveTelemetry {
+    pub output_buffer_frames: u32,
+    pub input_buffer_frames: u32,
+    pub monitor_queue_frames: u32,
+    /// Frecuencia de la entrada activa, para pasar `monitor_queue_frames` a milisegundos; `None`
+    /// si no hay ninguna entrada activa (monitorizando o grabando) ahora mismo.
+    pub input_sample_rate: Option<u32>,
+    pub monitor_lost_frames: u32,
+    pub dropped_samples: u64,
 }
 
 impl Dialog {
@@ -232,8 +281,10 @@ impl Dialog {
         std::mem::take(&mut self.saved)
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, in_use: &str) -> bool {
+    pub fn show(&mut self, ctx: &egui::Context, in_use: &str, live: LiveTelemetry) -> bool {
         let mut open = true;
+        // La telemetría en directo cambia sola; sin esto solo se repintaría con un evento de ratón/teclado.
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
         egui::Window::new("Configuración de audio")
             .open(&mut open)
             .resizable(false)
@@ -428,10 +479,13 @@ impl Dialog {
                         ui.label("Midiendo…");
                     }
                     match &self.measured {
-                        Some(Ok(ms)) => {
+                        Some(Ok((ms, warning))) => {
                             ui.label(format!("Latencia de ida y vuelta: {ms:.1} ms"));
                             if ui.button("Usar para adelantar la grabación").clicked() {
                                 self.settings.recording_offset_ms = *ms;
+                            }
+                            if let Some(warning) = warning {
+                                ui.colored_label(egui::Color32::from_rgb(235, 160, 70), warning);
                             }
                         }
                         Some(Err(e)) => {
@@ -440,6 +494,25 @@ impl Dialog {
                         None => {}
                     }
                 });
+                ui.label(format!(
+                    "En directo ahora: búfer de salida {} muestras.",
+                    live.output_buffer_frames
+                ));
+                match live.input_sample_rate {
+                    Some(rate) if rate > 0 => {
+                        let queue_ms = live.monitor_queue_frames as f32 * 1000.0 / rate as f32;
+                        ui.label(format!(
+                            "Búfer de entrada {} muestras, cola del monitor {} muestras ({queue_ms:.1} ms), recortados o perdidos en la cola {} (incluye los recortes normales de reajuste), muestras descartadas {}.",
+                            live.input_buffer_frames,
+                            live.monitor_queue_frames,
+                            live.monitor_lost_frames,
+                            live.dropped_samples,
+                        ));
+                    }
+                    _ => {
+                        ui.label("Sin entrada activa (activa «Escuchar» o graba para ver el búfer real y la cola del monitor).");
+                    }
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Carpeta de grabaciones…").clicked() {
                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
@@ -492,6 +565,62 @@ mod tests {
         }
         assert!(validate_buffer(Some(0), &cpal::SupportedBufferSize::Unknown).is_err());
         assert!(validate_buffer(Some(256), &cpal::SupportedBufferSize::Unknown).is_ok());
+    }
+
+    fn stream_config(rate: u32, buffer: cpal::SupportedBufferSize) -> cpal::SupportedStreamConfig {
+        cpal::SupportedStreamConfig::new(2, rate, buffer, cpal::SampleFormat::F32)
+    }
+
+    fn config_range(
+        min_rate: u32,
+        max_rate: u32,
+        buffer: cpal::SupportedBufferSize,
+    ) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(
+            2,
+            min_rate,
+            max_rate,
+            buffer,
+            cpal::SampleFormat::F32,
+        )
+    }
+
+    #[test]
+    fn an_unsupported_input_buffer_falls_back_with_a_warning_instead_of_failing() {
+        let default = stream_config(48000, cpal::SupportedBufferSize::Range { min: 128, max: 1024 });
+        let mut settings = Settings::default();
+        settings.buffer_frames = Some(64); // por debajo del mínimo que admite el dispositivo
+        let (config, warning) = choose_input_config(default, std::iter::empty(), &settings).unwrap();
+        assert_eq!(config.sample_rate(), 48000, "se queda con el valor por defecto");
+        assert!(warning.is_some(), "debe avisar de que no se pudo aplicar el búfer pedido");
+    }
+
+    #[test]
+    fn a_supported_input_buffer_gives_no_warning() {
+        let default = stream_config(48000, cpal::SupportedBufferSize::Range { min: 128, max: 1024 });
+        let mut settings = Settings::default();
+        settings.buffer_frames = Some(256);
+        let (_, warning) = choose_input_config(default, std::iter::empty(), &settings).unwrap();
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn a_different_sample_rate_is_picked_from_the_supported_ranges() {
+        let default = stream_config(48000, cpal::SupportedBufferSize::Unknown);
+        let mut settings = Settings::default();
+        settings.sample_rate = Some(44100);
+        let ranges = vec![config_range(44100, 44100, cpal::SupportedBufferSize::Unknown)];
+        let (config, _) = choose_input_config(default, ranges.into_iter(), &settings).unwrap();
+        assert_eq!(config.sample_rate(), 44100);
+    }
+
+    #[test]
+    fn an_unsupported_sample_rate_is_a_real_error() {
+        let default = stream_config(48000, cpal::SupportedBufferSize::Unknown);
+        let mut settings = Settings::default();
+        settings.sample_rate = Some(96000);
+        let ranges = vec![config_range(44100, 48000, cpal::SupportedBufferSize::Unknown)];
+        assert!(choose_input_config(default, ranges.into_iter(), &settings).is_err());
     }
 
     #[test]

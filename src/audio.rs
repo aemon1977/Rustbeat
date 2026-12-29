@@ -98,6 +98,10 @@ pub struct AudioTelemetry {
     pub xruns: AtomicU32,
     pub stream_errors: AtomicU32,
     pub buffer_frames: AtomicU32,
+    /// Retardo (en frames de entrada) que de verdad guarda la cola del monitor; 0 si no hay monitor activo
+    pub monitor_queue_frames: AtomicU32,
+    /// Frames perdidos por desbordamiento del canal del monitor (cola llena) desde que arrancó el motor
+    pub monitor_lost_frames: AtomicU32,
     /// Canales de salida del dispositivo abierto (0 = aún no se sabe)
     pub device_channels: AtomicU32,
     pub compensation_frames: AtomicU32,
@@ -124,6 +128,8 @@ impl AudioTelemetry {
             xruns: AtomicU32::new(0),
             stream_errors: AtomicU32::new(0),
             buffer_frames: AtomicU32::new(0),
+            monitor_queue_frames: AtomicU32::new(0),
+            monitor_lost_frames: AtomicU32::new(0),
             device_channels: AtomicU32::new(0),
             compensation_frames: AtomicU32::new(0),
             compensation_limited: AtomicBool::new(false),
@@ -1554,6 +1560,16 @@ impl AudioCore {
         self.direct_out = (0..DIRECT_PAIRS).map(|_| [vec![0.0; max_frames], vec![0.0; max_frames]]).collect();
     }
 
+    /// Retardo real de la cola del monitor (en frames de entrada); `None` si no hay monitor activo
+    pub fn monitor_queue_frames(&self) -> Option<u32> {
+        self.monitor.as_deref().map(|m| m.queued_frames() as u32)
+    }
+
+    /// Frames perdidos por desbordamiento del canal del monitor; `None` si no hay monitor activo
+    pub fn monitor_lost_frames(&self) -> Option<u32> {
+        self.monitor.as_deref().map(|m| m.lost_frames() as u32)
+    }
+
     pub fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         let frames = out_l.len().min(out_r.len());
         for (pair, used) in self.direct_used.iter_mut().enumerate() {
@@ -1592,7 +1608,7 @@ impl AudioCore {
 
         self.configure_compensation();
         if let Some(monitor) = &mut self.monitor {
-            monitor.prepare();
+            monitor.prepare(frames);
         }
 
         let (loop_start, mut loop_end) = match self.project.loop_mode {
@@ -2385,6 +2401,12 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             tel_cb
                 .compensation_limited
                 .store(core.compensation.limited, Ordering::Relaxed);
+            tel_cb
+                .monitor_queue_frames
+                .store(core.monitor_queue_frames().unwrap_or(0), Ordering::Relaxed);
+            tel_cb
+                .monitor_lost_frames
+                .store(core.monitor_lost_frames().unwrap_or(0), Ordering::Relaxed);
             tel_cb.is_playing.store(core.playing || core.count_in > 0.0, Ordering::Relaxed);
             tel_cb
                 .playhead_step_bits

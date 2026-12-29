@@ -255,6 +255,33 @@ fn virtual_input_stream_monitors_without_recording_or_opening_a_second_device() 
     assert!(render(&mut core, 512) < 1e-6);
 }
 
+/// Solo se ejecuta con el dispositivo virtual configurado por scripts/test-virtual-audio.sh.
+/// Comprueba el problema 1 (src/input.rs ignoraba `buffer_frames` en la entrada) contra un
+/// dispositivo real, no solo con las condiciones sintéticas de `audio_settings::tests`.
+#[test]
+#[ignore]
+fn virtual_input_stream_honors_the_configured_buffer_size() {
+    assert_eq!(std::env::var("FLRS_VIRTUAL_INPUT").as_deref(), Ok("1"));
+    let mut settings = crate::audio_settings::Settings::load();
+    settings.buffer_frames = Some(128);
+    settings.save().unwrap();
+    let (feed, _reader) = crate::monitor::bridge();
+    let input = crate::input::Recorder::start_with_monitor(Some(feed.clone()), false).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    println!("aviso de búfer no admitido: {:?}", input.buffer_warning);
+    println!("último bloque de entrada real: {}", feed.last_input_block());
+    assert!(
+        input.buffer_warning.is_none(),
+        "el dispositivo virtual debería admitir 128 muestras"
+    );
+    // No se compara el bloque real con 128: el "monitor" de un sink nulo de PulseAudio/PipeWire
+    // no garantiza el período exacto pedido (es un servidor de audio por software, no el hardware).
+    // Lo que importa aquí es que `start_with_monitor` haya aplicado `Fixed(128)` sin fallar (si no
+    // lo hubiera admitido, `buffer_warning` no sería `None`) y que `note_input_block` refleje el
+    // tamaño que de verdad entrega el dispositivo, sea cual sea.
+    assert!(feed.last_input_block() > 0);
+}
+
 #[test]
 fn native_filter_midi_and_fine_master_tuning_update_the_playing_instrument() {
     use crate::model::{AutoTarget, ChannelInstrument};
