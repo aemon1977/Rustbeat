@@ -28,6 +28,19 @@ x11rb = "0.13"
 libc = "0.2"
 vst3-host = { version = "=0.11.1", default-features = false }
 
+[features]
+# Apagada por defecto: necesita LLVM/Clang y un compilador de C++ cruzado para compilar (descarga
+# el SDK de Steinberg la primera vez, o usa CPAL_ASIO_DIR si ya está puesto). Ver notas en
+# preferred_host (audio_settings.rs): nunca se activa sola, hay que pedirlo en Ajustes de audio.
+# Solo tiene sentido en Windows.
+asio = ["cpal/asio"]
+
+[patch.crates-io]
+# asio-sys 0.4.0 no compila contra el SDK de Steinberg actual (2.3.5): a create_lib() y
+# create_bindings() les falta la raíz del SDK en las rutas de inclusión, y bindgen calcula mal
+# el layout de AsioDrivers frente al compilador real. Parche mínimo en vendor/, ver su build.rs.
+asio-sys = { path = "vendor/asio-sys-0.4.0" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

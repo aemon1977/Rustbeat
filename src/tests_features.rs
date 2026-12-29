@@ -2632,8 +2632,9 @@ fn audio_editor_normalize_and_reverse_helpers() {
 #[test]
 #[ignore = "necesita dispositivos de audio reales"]
 fn device_list_has_readable_unique_names() {
+    let settings = crate::audio_settings::Settings::default();
     for input in [true, false] {
-        let labels = crate::audio_settings::device_labels(input);
+        let labels = crate::audio_settings::device_labels(input, &settings);
         println!("{} -> {labels:#?}", if input { "entradas" } else { "salidas" });
         let mut sorted = labels.clone();
         sorted.sort();
@@ -2647,7 +2648,8 @@ fn device_list_has_readable_unique_names() {
 #[ignore = "necesita dispositivos de audio reales"]
 fn named_input_devices_report_a_format() {
     use cpal::traits::DeviceTrait;
-    for (label, dev) in crate::audio_settings::list_devices(true) {
+    let settings = crate::audio_settings::Settings::default();
+    for (label, dev) in crate::audio_settings::list_devices(true, &settings) {
         println!("{label}: {:?}", dev.default_input_config().map(|c| (c.channels(), c.sample_rate(), c.sample_format())));
     }
 }

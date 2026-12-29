@@ -25,6 +25,10 @@ pub struct Settings {
     pub record_click: bool,
     /// La guía rápida se abre sola la primera vez
     pub guide_seen: bool,
+    /// Windows, con la feature "asio" compilada y un driver ASIO instalado: usarlo en vez de
+    /// WASAPI. Nunca se activa solo: si cambia a mitad de uso, los nombres de dispositivo
+    /// guardados (de un host distinto) dejan de existir y hay que volver a elegirlos.
+    pub use_asio: bool,
 }
 
 impl Settings {
@@ -45,12 +49,34 @@ impl Settings {
     }
 }
 
+/// Host de cpal a usar. En Windows, WASAPI (el host por defecto) siempre llama al búfer con el
+/// periodo que decide el propio dispositivo, sea cual sea el tamaño de búfer pedido: no hay forma
+/// de bajar de ahí sin modo exclusivo, que cpal no implementa. ASIO sí lo hace (bypasa la pila de
+/// WASAPI), pero solo se prueba si el usuario lo pide explícitamente (`settings.use_asio`): los
+/// nombres de dispositivo guardados son de un host concreto, así que cambiar de host solo no
+/// pasa inadvertido. En Linux (ALSA) y macOS (CoreAudio) el búfer pedido sí controla el periodo
+/// real, así que ahí siempre es el host por defecto.
+pub fn preferred_host(settings: &Settings) -> cpal::Host {
+    #[cfg(all(windows, feature = "asio"))]
+    {
+        if settings.use_asio {
+            if let Ok(host) = cpal::host_from_id(cpal::HostId::Asio) {
+                if host.devices().is_ok_and(|mut d| d.next().is_some()) {
+                    return host;
+                }
+            }
+        }
+    }
+    let _ = settings;
+    cpal::default_host()
+}
+
 /// Dispositivos reales del sistema con un nombre que sirva para reconocerlos.
 /// En Linux/ALSA se descartan los plugins internos (conversores, JACK, OSS, "descartar muestras"...)
 /// y las variantes duplicadas de una misma tarjeta; si varios dispositivos se llaman igual
 /// (p. ej. cuatro capturadoras iguales) se añade la tarjeta entre paréntesis.
-pub fn list_devices(input: bool) -> Vec<(String, cpal::Device)> {
-    let host = cpal::default_host();
+pub fn list_devices(input: bool, settings: &Settings) -> Vec<(String, cpal::Device)> {
+    let host = preferred_host(settings);
     let all: Vec<cpal::Device> = if input {
         host.input_devices().map(|d| d.collect()).unwrap_or_default()
     } else {
@@ -104,22 +130,22 @@ pub fn list_devices(input: bool) -> Vec<(String, cpal::Device)> {
         .collect()
 }
 
-pub fn find_device(input: bool, label: &str) -> Option<cpal::Device> {
-    list_devices(input).into_iter().find(|(l, _)| l == label).map(|(_, d)| d)
+pub fn find_device(input: bool, label: &str, settings: &Settings) -> Option<cpal::Device> {
+    list_devices(input, settings).into_iter().find(|(l, _)| l == label).map(|(_, d)| d)
 }
 
 /// Nombre del dispositivo que Windows/Linux marcan como predeterminado (para mostrarlo en el desplegable)
-pub fn default_label(input: bool) -> Option<String> {
+pub fn default_label(input: bool, settings: &Settings) -> Option<String> {
     use cpal::traits::HostTrait;
-    let host = cpal::default_host();
+    let host = preferred_host(settings);
     let device = if input { host.default_input_device() } else { host.default_output_device() };
     device
         .and_then(|d| d.description().ok())
         .map(|d| crate::input::spanish_device_name(d.name()))
 }
 
-pub fn device_labels(input: bool) -> Vec<String> {
-    list_devices(input).into_iter().map(|(l, _)| l).collect()
+pub fn device_labels(input: bool, settings: &Settings) -> Vec<String> {
+    list_devices(input, settings).into_iter().map(|(l, _)| l).collect()
 }
 
 pub fn output_config(
@@ -218,16 +244,16 @@ fn validate_buffer(
 }
 
 fn validate(settings: &Settings) -> Result<(), String> {
-    let host = cpal::default_host();
+    let host = preferred_host(settings);
     let output = if let Some(name) = &settings.output_device {
-        find_device(false, name)
+        find_device(false, name, settings)
     } else {
         host.default_output_device()
     }
     .ok_or("No está disponible la salida seleccionada")?;
     output_config(&output, settings)?;
     if let Some(name) = &settings.input_device {
-        if find_device(true, name).is_none() {
+        if find_device(true, name, settings).is_none() {
             return Err(format!("No está disponible la entrada: {name}"));
         }
     }
@@ -261,16 +287,19 @@ pub struct LiveTelemetry {
 
 impl Dialog {
     pub fn new() -> Self {
-        let devices = device_labels(false);
-        let inputs = device_labels(true);
+        let settings = Settings::load();
+        let devices = device_labels(false, &settings);
+        let inputs = device_labels(true, &settings);
+        let default_output = default_label(false, &settings);
+        let default_input = default_label(true, &settings);
         Self {
-            settings: Settings::load(),
+            settings,
             devices,
             inputs,
             message: String::new(),
             saved: false,
-            default_output: default_label(false),
-            default_input: default_label(true),
+            default_output,
+            default_input,
             measuring: None,
             measured: None,
         }
@@ -290,6 +319,19 @@ impl Dialog {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(format!("En uso ahora: {in_use}")).strong());
+                #[cfg(all(windows, feature = "asio"))]
+                {
+                    if ui
+                        .checkbox(&mut self.settings.use_asio, "Usar ASIO en vez de WASAPI")
+                        .on_hover_text("Solo si tienes instalado un driver ASIO para tu interfaz. Cambia los nombres de dispositivo disponibles: vuelve a elegir salida y entrada después de activarlo o desactivarlo, y pulsa «Buscar de nuevo».")
+                        .changed()
+                    {
+                        self.devices = device_labels(false, &self.settings);
+                        self.inputs = device_labels(true, &self.settings);
+                        self.default_output = default_label(false, &self.settings);
+                        self.default_input = default_label(true, &self.settings);
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label(format!(
                         "Detectados: {} de salida, {} de entrada",
@@ -301,10 +343,10 @@ impl Dialog {
                         .on_hover_text("Vuelve a pedir la lista al sistema (tras conectar un micrófono o unos auriculares)")
                         .clicked()
                     {
-                        self.devices = device_labels(false);
-                        self.inputs = device_labels(true);
-                        self.default_output = default_label(false);
-                        self.default_input = default_label(true);
+                        self.devices = device_labels(false, &self.settings);
+                        self.inputs = device_labels(true, &self.settings);
+                        self.default_output = default_label(false, &self.settings);
+                        self.default_input = default_label(true, &self.settings);
                     }
                 });
                 if self.inputs.is_empty() {

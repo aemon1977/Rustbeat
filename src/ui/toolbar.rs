@@ -464,8 +464,9 @@ pub fn draw_toolbar(
                 }
                 rec_btn.context_menu(|ui| {
                     ui.label(RichText::new("Entrada de grabación").strong());
-                    let current = crate::audio_settings::Settings::load().input_device;
-                    let names = crate::audio_settings::device_labels(true);
+                    let settings = crate::audio_settings::Settings::load();
+                    let current = settings.input_device.clone();
+                    let names = crate::audio_settings::device_labels(true, &settings);
                     let mut pick = None;
                     if ui.selectable_label(current.is_none(), "Predeterminada del sistema").clicked() {
                         pick = Some(None);

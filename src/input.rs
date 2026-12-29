@@ -181,10 +181,10 @@ impl Recorder {
         monitor: Option<crate::monitor::MonitorSend>,
         capture: bool,
     ) -> Result<Self, String> {
-        let host = cpal::default_host();
         let settings = crate::audio_settings::Settings::load();
+        let host = crate::audio_settings::preferred_host(&settings);
         let device = if let Some(name) = &settings.input_device {
-            crate::audio_settings::find_device(true, name)
+            crate::audio_settings::find_device(true, name, &settings)
                 .ok_or_else(|| format!("La entrada seleccionada no está disponible: {name}"))?
         } else {
             host.default_input_device()
