@@ -21,6 +21,7 @@ mod formats;
 mod history;
 mod input;
 mod latency;
+mod license;
 mod instrument;
 mod midi_control;
 mod model;
@@ -38,6 +39,8 @@ mod vst3_gui;
 mod wav;
 #[cfg(target_os = "windows")]
 mod win_gui;
+#[cfg(target_os = "macos")]
+mod mac_gui;
 
 #[cfg(test)]
 use audio::render_project_to_wav;
@@ -111,6 +114,9 @@ struct FlRustStudioApp {
     project_info_open: bool,
     guide_open: bool,
     about_open: bool,
+    license_open: bool,
+    license_input: String,
+    license_message: String,
     midi_automation: midi_control::AutomationRecorder,
     cc_decoder: midi_control::ControlDecoder,
     param_decoder: midi_control::ParamDecoder,
@@ -181,6 +187,9 @@ impl FlRustStudioApp {
             project_info_open: false,
             guide_open: !audio_settings::Settings::load().guide_seen,
             about_open: false,
+            license_open: false,
+            license_input: String::new(),
+            license_message: String::new(),
             midi_automation: Default::default(),
             cc_decoder: Default::default(),
             param_decoder: Default::default(),
@@ -922,6 +931,51 @@ impl FlRustStudioApp {
             });
     }
 
+    /// Ayuda > Activar licencia: pegar la licencia que da el creador de licencias
+    fn draw_license(&mut self, ctx: &egui::Context) {
+        if !self.license_open {
+            return;
+        }
+        let status = license::load();
+        egui::Window::new("Activar licencia")
+            .open(&mut self.license_open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                match &status {
+                    Some(s) => {
+                        let text = match s.expires {
+                            None => "Licencia activa, sin caducidad.".to_string(),
+                            Some(exp) => {
+                                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                format!("Licencia activa: quedan {} días.", (exp.saturating_sub(now)) / 86400)
+                            }
+                        };
+                        ui.colored_label(crate::ui::theme::FL_GREEN, text);
+                    }
+                    None => {
+                        ui.label("Versión de prueba: sin licencia activa no se puede exportar.");
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label("Pega aquí tu licencia:");
+                ui.text_edit_multiline(&mut self.license_input);
+                if ui.button("Activar").clicked() {
+                    match license::save(self.license_input.trim()) {
+                        Ok(_) => {
+                            self.license_message = "Licencia activada.".into();
+                            self.license_input.clear();
+                        }
+                        Err(e) => self.license_message = format!("No es válida: {e}"),
+                    }
+                }
+                if !self.license_message.is_empty() {
+                    ui.label(&self.license_message);
+                }
+            });
+    }
+
     fn draw_project_info(&mut self, ctx: &egui::Context, sync_needed: &mut bool) {
         if !self.project_info_open {
             return;
@@ -1159,6 +1213,12 @@ use egui::{Key, Modifiers};
     }
 
     fn open_export(&mut self, mode: LoopMode) {
+        if license::load().is_none() {
+            self.license_open = true;
+            self.license_message = "Versión de prueba: activa una licencia (Ayuda > Activar licencia) para poder exportar.".into();
+            self.hint = self.license_message.clone();
+            return;
+        }
         self.export_dialog = Some(export::Options {
             mode,
             format: export::Format::Wav16,
@@ -1554,6 +1614,7 @@ impl eframe::App for FlRustStudioApp {
             ToolbarAction::ProjectInfo => self.project_info_open = !self.project_info_open,
             ToolbarAction::Guide => self.guide_open = !self.guide_open,
             ToolbarAction::About => self.about_open = !self.about_open,
+            ToolbarAction::License => self.license_open = !self.license_open,
             ToolbarAction::MidiLinks => self.midi_links_open = true,
             ToolbarAction::RescanMidi => {
                 self.midi.rescan(self.audio.tx.clone());
@@ -1965,6 +2026,7 @@ impl eframe::App for FlRustStudioApp {
         self.draw_midi_links(ctx, &mut sync_needed);
         self.draw_project_info(ctx, &mut sync_needed);
         self.draw_about(ctx);
+        self.draw_license(ctx);
         self.draw_guide(ctx);
         self.draw_confirm(ctx);
         self.poll_freeze(ctx, &mut sync_needed);

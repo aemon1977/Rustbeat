@@ -17,6 +17,8 @@ pub struct PluginWindow {
     host: (RustConnection, u32, u32),
     #[cfg(target_os = "windows")]
     host: crate::win_gui::HostWindow,
+    #[cfg(target_os = "macos")]
+    host: crate::mac_gui::HostWindow,
 }
 
 impl PluginWindow {
@@ -36,6 +38,14 @@ impl PluginWindow {
         )?;
         #[cfg(target_os = "windows")]
         let parent = unsafe { vst3_host::plugin::WindowHandle::from_hwnd(host.handle()) };
+        #[cfg(target_os = "macos")]
+        let host = crate::mac_gui::HostWindow::open(
+            title,
+            width.clamp(100, 8192) as u32,
+            height.clamp(80, 8192) as u32,
+        )?;
+        #[cfg(target_os = "macos")]
+        let parent = unsafe { vst3_host::plugin::WindowHandle::from_nsview(host.handle()) };
         if let Err(e) = plugin.open_editor(parent) {
             #[cfg(target_os = "linux")]
             {
@@ -43,6 +53,8 @@ impl PluginWindow {
             let _ = host.0.flush();
             }
             #[cfg(target_os = "windows")]
+            host.destroy();
+            #[cfg(target_os = "macos")]
             host.destroy();
             return Err(format!("No se pudo abrir la ventana VST3: {e}"));
         }
@@ -59,7 +71,7 @@ impl PluginWindow {
                     .width(width.clamp(100,8192) as u32).height(height.clamp(80,8192) as u32));
                 let _ = self.host.0.flush();
                 }
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 self.host.resize(width.clamp(100, 8192) as u32, height.clamp(80, 8192) as u32);
             }
         }
@@ -75,7 +87,7 @@ impl PluginWindow {
             }
         }
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.host.alive()
         }
@@ -90,7 +102,7 @@ impl Drop for PluginWindow {
         let _ = self.host.0.destroy_window(self.host.1);
         let _ = self.host.0.flush();
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.host.destroy();
     }
 }

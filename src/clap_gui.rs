@@ -22,6 +22,8 @@ pub struct PluginWindow {
     host: Option<(RustConnection, u32, u32)>,
     #[cfg(target_os = "windows")]
     host: Option<crate::win_gui::HostWindow>,
+    #[cfg(target_os = "macos")]
+    host: Option<crate::mac_gui::HostWindow>,
 }
 
 impl PluginWindow {
@@ -120,6 +122,51 @@ impl PluginWindow {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn open(instance: &mut PluginInstance<Host>, title: &str) -> Result<Self, String> {
+        let handle = instance.plugin_handle();
+        let gui = handle
+            .get_extension::<PluginGui>()
+            .ok_or("Este plugin no tiene ventana propia")?;
+        let api = GuiApiType::COCOA;
+        let configuration = |is_floating| GuiConfiguration {
+            api_type: api,
+            is_floating,
+        };
+        let embedded = gui.is_api_supported(&handle, configuration(false));
+        if !embedded && !gui.is_api_supported(&handle, configuration(true)) {
+            return Err("La ventana de este plugin no es compatible con Cocoa".into());
+        }
+        gui.create(&handle, configuration(!embedded))
+            .map_err(|e| format!("No se pudo crear la ventana: {e}"))?;
+        if !embedded {
+            if let Err(e) = gui.show(&handle) {
+                gui.destroy(&handle);
+                return Err(format!("No se pudo mostrar la ventana: {e}"));
+            }
+            return Ok(Self { host: None });
+        }
+        let size = gui.get_size(&handle);
+        let (width, height) = size.map_or((640, 400), |s| (s.width, s.height));
+        let host = crate::mac_gui::HostWindow::open(title, width, height).and_then(|host| {
+            // SAFETY: NSView válida durante toda la vida del editor y hasta gui.destroy.
+            let parent = unsafe { Window::from_cocoa_nsview(host.handle()) };
+            unsafe { gui.set_parent(&handle, parent) }
+                .map_err(|e| format!("El plugin no aceptó la ventana Cocoa: {e}"))?;
+            Ok(host)
+        });
+        match host {
+            Ok(host) => {
+                let _ = gui.show(&handle);
+                Ok(Self { host: Some(host) })
+            }
+            Err(error) => {
+                gui.destroy(&handle);
+                Err(error)
+            }
+        }
+    }
+
     /// `false` cuando el usuario ha pulsado el botón de cerrar
     #[cfg(target_os = "linux")]
     pub fn alive(&mut self, resize: Option<(u32, u32)>) -> bool {
@@ -159,6 +206,17 @@ impl PluginWindow {
         host.alive()
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn alive(&mut self, resize: Option<(u32, u32)>) -> bool {
+        let Some(host) = &mut self.host else {
+            return true;
+        };
+        if let Some((width, height)) = resize {
+            host.resize(width, height);
+        }
+        host.alive()
+    }
+
     /// Destruye primero la interfaz del plugin y después nuestra ventana
     pub fn close(self, instance: &mut PluginInstance<Host>) {
         let handle = instance.plugin_handle();
@@ -171,6 +229,10 @@ impl PluginWindow {
             let _ = connection.flush();
         }
         #[cfg(target_os = "windows")]
+        if let Some(host) = self.host {
+            host.destroy();
+        }
+        #[cfg(target_os = "macos")]
         if let Some(host) = self.host {
             host.destroy();
         }
