@@ -142,6 +142,18 @@ struct AudioTake {
     began: std::time::Instant,
 }
 
+/// Segundos (con signo) que hay que desplazar `marker.step` para que la toma quede alineada con
+/// el instante real en que el dispositivo de entrada capturó su primera muestra, en vez de con
+/// cuándo el hilo de la interfaz se enteró de ello. No cambiar esta cuenta sin pasar sus pruebas:
+/// es la alineación real con el dispositivo que no hay que romper.
+fn alignment_delta_seconds(capture: std::time::Instant, playback: std::time::Instant) -> f32 {
+    if capture >= playback {
+        capture.duration_since(playback).as_secs_f32()
+    } else {
+        -playback.duration_since(capture).as_secs_f32()
+    }
+}
+
 impl FlRustStudioApp {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::start_session();
@@ -617,7 +629,12 @@ impl FlRustStudioApp {
         if wanted && self.recorder.is_none() && self.monitor_input.is_none() && !self.monitor_failed
         {
             match input::Recorder::start_with_monitor(self.monitor_feed.clone(), false) {
-                Ok(input) => self.monitor_input = Some(input),
+                Ok(input) => {
+                    if let Some(warning) = &input.buffer_warning {
+                        self.notice = Some(warning.clone());
+                    }
+                    self.monitor_input = Some(input);
+                }
                 Err(error) => {
                     self.monitor_failed = true;
                     self.notice = Some(format!(
@@ -707,6 +724,7 @@ impl FlRustStudioApp {
                     Some(token)
                 };
                 let source = recorder.device_name.clone();
+                let buffer_warning = recorder.buffer_warning.clone();
                 self.recorder = Some(AudioTake {
                     recorder,
                     routes,
@@ -717,6 +735,9 @@ impl FlRustStudioApp {
                     began: std::time::Instant::now(),
                 });
                 self.hint = format!("Grabando desde: {source} (● o ■ para terminar)");
+                if let Some(warning) = buffer_warning {
+                    self.notice = Some(warning);
+                }
             }
             Err(e) => self.hint = format!("No se pudo grabar: {e}"),
         }
@@ -736,11 +757,7 @@ impl FlRustStudioApp {
             .zip(take.recorder.first_capture_time());
         let start = match aligned {
             Some((marker, capture)) => {
-                let delta = if capture >= marker.playback {
-                    capture.duration_since(marker.playback).as_secs_f32()
-                } else {
-                    -marker.playback.duration_since(capture).as_secs_f32()
-                };
+                let delta = alignment_delta_seconds(capture, marker.playback);
                 self.project.shift_step_seconds(
                     marker.step,
                     delta - take.offset_ms.clamp(-2000.0, 2000.0) / 1000.0,
@@ -1458,7 +1475,42 @@ impl eframe::App for FlRustStudioApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(dialog) = &mut self.audio_settings {
-            if !dialog.show(ctx, &self.audio.telemetry.audio_device_name.lock()) {
+            let dropped_samples = self
+                .recorder
+                .as_ref()
+                .map(|t| t.recorder.dropped_now())
+                .or_else(|| self.monitor_input.as_ref().map(|r| r.dropped_now()))
+                .unwrap_or(0);
+            let input_sample_rate = self
+                .recorder
+                .as_ref()
+                .map(|t| t.recorder.sample_rate)
+                .or_else(|| self.monitor_input.as_ref().map(|r| r.sample_rate));
+            let live = audio_settings::LiveTelemetry {
+                output_buffer_frames: self
+                    .audio
+                    .telemetry
+                    .buffer_frames
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                input_buffer_frames: self
+                    .monitor_feed
+                    .as_ref()
+                    .map(|f| f.last_input_block())
+                    .unwrap_or(0),
+                monitor_queue_frames: self
+                    .audio
+                    .telemetry
+                    .monitor_queue_frames
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                input_sample_rate,
+                monitor_lost_frames: self
+                    .audio
+                    .telemetry
+                    .monitor_lost_frames
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                dropped_samples,
+            };
+            if !dialog.show(ctx, &self.audio.telemetry.audio_device_name.lock(), live) {
                 self.audio_settings = None;
             }
         }
@@ -2203,6 +2255,20 @@ mod tests {
         assert_eq!(preroll_frames(16.0, 120.0, 48000), 96000);
         assert_eq!(preroll_frames(0.0, 120.0, 48000), 0);
         assert_eq!(preroll_frames(-3.0, 120.0, 48000), 0);
+    }
+
+    #[test]
+    fn alignment_delta_matches_the_real_gap_between_capture_and_playback_marker() {
+        let base = std::time::Instant::now();
+        // La entrada capturó su primera muestra 30 ms después de que sonara el punto de partida:
+        // la toma hay que adelantarla esos 30 ms para que quede alineada con el dispositivo.
+        let late_capture = base + std::time::Duration::from_millis(30);
+        assert!((alignment_delta_seconds(late_capture, base) - 0.030).abs() < 1e-6);
+        // Al revés: la entrada capturó antes de que sonara el marcador (p. ej. búferes grandes
+        // en la salida), la toma hay que retrasarla.
+        let early_capture = base - std::time::Duration::from_millis(30);
+        assert!((alignment_delta_seconds(early_capture, base) + 0.030).abs() < 1e-6);
+        assert_eq!(alignment_delta_seconds(base, base), 0.0);
     }
 
     #[test]

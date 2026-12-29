@@ -124,7 +124,9 @@ where
 }
 
 /// Mide la latencia de ida y vuelta en milisegundos con los dispositivos de `settings`. Bloquea ~2 s.
-pub fn measure(settings: &Settings) -> Result<f32, String> {
+/// Mide la latencia y, si el búfer de entrada pedido no lo admitió este dispositivo (se usó el
+/// tamaño por defecto en su lugar), lo avisa junto al resultado en vez de callarlo.
+pub fn measure(settings: &Settings) -> Result<(f32, Option<String>), String> {
     let host = cpal::default_host();
     let out_dev = settings
         .output_device
@@ -140,22 +142,42 @@ pub fn measure(settings: &Settings) -> Result<f32, String> {
         .ok_or("No hay dispositivo de entrada (en Escritorio remoto Windows no los ofrece)")?;
 
     let out_cfg = crate::audio_settings::output_config(&out_dev, settings)?;
-    let in_cfg = in_dev.default_input_config().map_err(|e| e.to_string())?;
+    // Misma función que usará la grabación real: si el búfer pedido no lo admite la entrada,
+    // aquí también se cae al tamaño por defecto, así la medición no se desvía de lo real.
+    let (in_cfg, mut in_buffer_warning) = crate::audio_settings::input_config(&in_dev, settings)?;
     let (out_format, in_format) = (out_cfg.sample_format(), in_cfg.sample_format());
     let mut out_stream_cfg: cpal::StreamConfig = out_cfg.into();
     let mut in_stream_cfg: cpal::StreamConfig = in_cfg.into();
+    let fixed_requested = in_buffer_warning.is_none() && settings.buffer_frames.is_some();
     if let Some(frames) = settings.buffer_frames {
         out_stream_cfg.buffer_size = cpal::BufferSize::Fixed(frames);
-        in_stream_cfg.buffer_size = cpal::BufferSize::Fixed(frames);
+        if fixed_requested {
+            in_stream_cfg.buffer_size = cpal::BufferSize::Fixed(frames);
+        }
     }
     let in_rate = in_stream_cfg.sample_rate;
 
     let shared = Arc::new(Shared { emitted: Mutex::new(None), first_input: Mutex::new(None), recorded: Mutex::new(Vec::new()) });
-    let input = match in_format {
-        cpal::SampleFormat::F32 => input_stream::<f32>(&in_dev, in_stream_cfg, shared.clone()),
-        cpal::SampleFormat::I16 => input_stream::<i16>(&in_dev, in_stream_cfg, shared.clone()),
-        other => Err(format!("Formato de entrada no admitido: {other:?}")),
-    }?;
+    let build_input = |cfg: cpal::StreamConfig| -> Result<cpal::Stream, String> {
+        match in_format {
+            cpal::SampleFormat::F32 => input_stream::<f32>(&in_dev, cfg, shared.clone()),
+            cpal::SampleFormat::I16 => input_stream::<i16>(&in_dev, cfg, shared.clone()),
+            other => Err(format!("Formato de entrada no admitido: {other:?}")),
+        }
+    };
+    // Igual que en la grabación real: si el búfer pedido no arranca de verdad, se cae al
+    // tamaño por defecto en vez de hacer fallar la medición.
+    let input = match build_input(in_stream_cfg) {
+        Ok(stream) => stream,
+        Err(err) if fixed_requested => {
+            in_stream_cfg.buffer_size = cpal::BufferSize::Default;
+            in_buffer_warning = Some(format!(
+                "El búfer de entrada pedido no lo admite este dispositivo ({err}); se usa el tamaño por defecto."
+            ));
+            build_input(in_stream_cfg)?
+        }
+        Err(err) => return Err(err),
+    };
     let output = match out_format {
         cpal::SampleFormat::F32 => output_stream::<f32>(&out_dev, out_stream_cfg, shared.clone()),
         cpal::SampleFormat::I16 => output_stream::<i16>(&out_dev, out_stream_cfg, shared.clone()),
@@ -175,7 +197,9 @@ pub fn measure(settings: &Settings) -> Result<f32, String> {
     )?;
     let arrived = first + Duration::from_secs_f64(lag as f64 / in_rate as f64);
     let ms = arrived.checked_duration_since(emitted).map(|d| d.as_secs_f32() * 1000.0);
-    ms.filter(|ms| *ms < 1000.0).ok_or_else(|| "La medida salió incoherente; repítela".to_string())
+    ms.filter(|ms| *ms < 1000.0)
+        .ok_or_else(|| "La medida salió incoherente; repítela".to_string())
+        .map(|ms| (ms, in_buffer_warning))
 }
 
 #[cfg(test)]

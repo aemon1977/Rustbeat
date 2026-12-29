@@ -2,7 +2,7 @@
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 pub const MAX_INPUT_CHANNELS: usize = 64;
@@ -13,32 +13,53 @@ pub struct InputFrame {
     pub sample_rate: u32,
 }
 
+/// Margen fijo sobre los bloques reales de entrada y salida, para absorber que los dos
+/// dispositivos tienen relojes independientes (no van exactamente a la misma velocidad).
+/// ponytail: margen estático, no corrige el desvío de verdad; si con esto no basta, lo que
+/// hace falta es re-muestrear según el llenado de la cola, no agrandar esta constante a ciegas.
+const DRIFT_MARGIN_FRAMES: usize = 256;
+
+/// Más del doble del peor caso sano (los dos bloques al máximo que ofrece la interfaz, 2048
+/// muestras) para que el recorte de `prepare()` siempre pueda disparar: si la capacidad del
+/// canal fuera menor que `healthy * 2`, el canal se saturaría antes (perdiendo muestras en vez
+/// de recortar la cola) y el retardo quedaría clavado cerca del límite del canal.
+const QUEUE_CAPACITY_FRAMES: usize = 16384;
+
 #[derive(Clone)]
 pub struct MonitorSend {
     tx: Sender<InputFrame>,
     lost: Arc<AtomicU64>,
+    /// Último tamaño de bloque (en frames) que entregó de verdad el dispositivo de entrada
+    input_block: Arc<AtomicU32>,
 }
 
 pub struct MonitorReader {
     rx: Receiver<InputFrame>,
     lost: Arc<AtomicU64>,
+    input_block: Arc<AtomicU32>,
     pair: Option<(InputFrame, InputFrame)>,
     phase: f64,
+    /// Retardo (en frames de entrada) que de verdad guarda la cola tras el último `prepare()`
+    queued_frames: usize,
 }
 
 pub fn bridge() -> (MonitorSend, MonitorReader) {
-    let (tx, rx) = bounded(4096);
+    let (tx, rx) = bounded(QUEUE_CAPACITY_FRAMES);
     let lost = Arc::new(AtomicU64::new(0));
+    let input_block = Arc::new(AtomicU32::new(0));
     (
         MonitorSend {
             tx,
             lost: lost.clone(),
+            input_block: input_block.clone(),
         },
         MonitorReader {
             rx,
             lost,
+            input_block,
             pair: None,
             phase: 0.0,
+            queued_frames: 0,
         },
     )
 }
@@ -49,18 +70,38 @@ impl MonitorSend {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// Una vez por cada bloque que entrega de verdad el dispositivo de entrada (no una vez por
+    /// muestra), para que la cola sepa a qué tamaño de bloque está grabando en realidad.
+    pub fn note_input_block(&self, frames: usize) {
+        self.input_block.store(frames as u32, Ordering::Relaxed);
+    }
+
+    /// Último tamaño de bloque (en frames) que de verdad entregó el dispositivo de entrada
+    pub fn last_input_block(&self) -> u32 {
+        self.input_block.load(Ordering::Relaxed)
+    }
 }
 
 impl MonitorReader {
-    #[cfg(test)]
+    /// Frames perdidos por desbordamiento del canal del monitor (cola llena) desde que se creó
     pub fn lost_frames(&self) -> u64 {
         self.lost.load(Ordering::Relaxed)
     }
 
-    /// Limita el retardo tras una pausa de la salida; no reproduce audio antiguo indefinidamente.
-    pub fn prepare(&mut self) {
-        if self.rx.len() > 2048 {
-            while self.rx.len() > 1024 {
+    /// Retardo real de la cola (en frames de entrada) tras el último `prepare()`
+    pub fn queued_frames(&self) -> usize {
+        self.queued_frames
+    }
+
+    /// Limita el retardo al tamaño real de los bloques de entrada y salida (más un margen por el
+    /// desvío de los dos relojes), en vez de a un tope fijo ajeno a la configuración real.
+    /// `output_block_frames` es el tamaño del bloque de salida que se está rellenando ahora mismo.
+    pub fn prepare(&mut self, output_block_frames: usize) {
+        let input_block = self.input_block.load(Ordering::Relaxed).max(1) as usize;
+        let healthy = input_block.max(output_block_frames) + DRIFT_MARGIN_FRAMES;
+        if self.rx.len() > healthy * 2 {
+            while self.rx.len() > healthy {
                 if self.rx.try_recv().is_err() {
                     break;
                 }
@@ -69,6 +110,7 @@ impl MonitorReader {
             self.pair = None;
             self.phase = 0.0;
         }
+        self.queued_frames = self.rx.len();
     }
 
     pub fn next(&mut self, output_rate: f32) -> Option<InputFrame> {
@@ -142,13 +184,53 @@ mod tests {
     #[test]
     fn overflow_and_recovery_are_bounded() {
         let (tx, mut rx) = bridge();
+        let sent = QUEUE_CAPACITY_FRAMES + 904;
+        for _ in 0..sent {
+            tx.send(frame(0.25, 48000));
+        }
+        assert_eq!(rx.rx.len(), QUEUE_CAPACITY_FRAMES);
+        assert_eq!(rx.lost_frames(), 904);
+        rx.prepare(128); // sin note_input_block: se asume 1 frame de entrada, manda la salida
+        assert_eq!(rx.rx.len(), 128 + DRIFT_MARGIN_FRAMES);
+        assert_eq!(rx.next(48000.0).unwrap().samples[0], 0.25);
+    }
+
+    #[test]
+    fn the_queue_adapts_to_the_real_block_sizes_instead_of_a_fixed_cap() {
+        let (tx, mut rx) = bridge();
+        tx.note_input_block(64);
         for _ in 0..5000 {
             tx.send(frame(0.25, 48000));
         }
-        assert_eq!(rx.rx.len(), 4096);
-        assert_eq!(rx.lost_frames(), 904);
-        rx.prepare();
-        assert_eq!(rx.rx.len(), 1024);
-        assert_eq!(rx.next(48000.0).unwrap().samples[0], 0.25);
+        rx.prepare(64);
+        assert_eq!(rx.rx.len(), 64 + DRIFT_MARGIN_FRAMES);
+        assert_eq!(rx.queued_frames(), 64 + DRIFT_MARGIN_FRAMES);
+    }
+
+    #[test]
+    fn a_backlog_within_the_healthy_margin_is_left_alone() {
+        let (tx, mut rx) = bridge();
+        tx.note_input_block(128);
+        for _ in 0..300 {
+            tx.send(frame(0.5, 48000));
+        }
+        rx.prepare(128);
+        assert_eq!(rx.rx.len(), 300, "un retardo normal no debe recortarse");
+    }
+
+    #[test]
+    fn the_queue_still_trims_at_the_largest_buffer_the_ui_offers() {
+        // Con bloques de 2048 muestras (el mayor que ofrece el diálogo de audio), el umbral de
+        // recorte (healthy * 2) debe seguir cabiendo bajo la capacidad del canal; si no, el canal
+        // se satura antes de poder recortar y el retardo queda clavado cerca del límite.
+        let (tx, mut rx) = bridge();
+        tx.note_input_block(2048);
+        for _ in 0..(QUEUE_CAPACITY_FRAMES + 1000) {
+            tx.send(frame(0.25, 48000));
+        }
+        rx.prepare(2048);
+        let healthy = 2048 + DRIFT_MARGIN_FRAMES;
+        assert_eq!(rx.rx.len(), healthy);
+        assert_eq!(rx.queued_frames(), healthy);
     }
 }

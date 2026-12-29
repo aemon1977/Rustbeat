@@ -161,9 +161,17 @@ pub struct Recorder {
     pub sample_rate: u32,
     pub channels: usize,
     pub device_name: String,
+    /// Si el búfer pedido en Configuración de audio no lo admite esta entrada, el motivo por el
+    /// que se grabó con el tamaño por defecto en su lugar.
+    pub buffer_warning: Option<String>,
 }
 
 impl Recorder {
+    /// Muestras descartadas por desbordamiento hasta ahora, mientras la toma sigue en curso
+    pub fn dropped_now(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub fn start() -> Result<Self, String> {
         Self::start_with_monitor(None, true)
@@ -186,14 +194,20 @@ impl Recorder {
             .description()
             .map(|d| spanish_device_name(d.name()))
             .unwrap_or_else(|_| "Entrada predeterminada".into());
-        let supported = device.default_input_config().map_err(|e| e.to_string())?;
+        let (supported, mut buffer_warning) =
+            crate::audio_settings::input_config(&device, &settings)?;
         let format = supported.sample_format();
         let sample_rate = supported.sample_rate();
         let channels = supported.channels() as usize;
         if channels == 0 {
             return Err("La entrada no tiene canales".into());
         }
-        let config: cpal::StreamConfig = supported.into();
+        let mut config: cpal::StreamConfig = supported.into();
+        if buffer_warning.is_none() {
+            if let Some(frames) = settings.buffer_frames {
+                config.buffer_size = cpal::BufferSize::Fixed(frames);
+            }
+        }
         let (tx, blocks) = crossbeam_channel::bounded::<CaptureBlock>(64);
         let (free_tx, free) = crossbeam_channel::bounded(64);
         for _ in 0..64 {
@@ -204,141 +218,77 @@ impl Recorder {
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let first_capture = std::sync::Arc::new(parking_lot::Mutex::new(None));
-        let stream = match format {
-            SampleFormat::F32 => input_stream::<f32>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::F64 => input_stream::<f64>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I8 => input_stream::<i8>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I16 => input_stream::<i16>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I24 => input_stream::<cpal::I24>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I32 => input_stream::<i32>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I64 => input_stream::<i64>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U8 => input_stream::<u8>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U16 => input_stream::<u16>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U24 => input_stream::<cpal::U24>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U32 => input_stream::<u32>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U64 => input_stream::<u64>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            other => return Err(format!("Formato de entrada no compatible: {other}")),
-        }?;
+        // Función en vez de cerrarla sobre `tx`/`free`: si el búfer pedido no arranca de
+        // verdad (el chequeo de rangos admitidos no lo detectó antes), hace falta reintentar
+        // con el tamaño por defecto, y eso exige volver a llamar con las mismas colas.
+        let build = |config: cpal::StreamConfig,
+                     tx: Sender<CaptureBlock>,
+                     free: Receiver<Vec<f32>>|
+         -> Result<cpal::Stream, String> {
+            match format {
+                SampleFormat::F32 => input_stream::<f32>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::F64 => input_stream::<f64>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I8 => input_stream::<i8>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I16 => input_stream::<i16>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I24 => input_stream::<cpal::I24>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I32 => input_stream::<i32>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I64 => input_stream::<i64>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U8 => input_stream::<u8>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U16 => input_stream::<u16>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U24 => input_stream::<cpal::U24>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U32 => input_stream::<u32>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U64 => input_stream::<u64>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                other => Err(format!("Formato de entrada no compatible: {other}")),
+            }
+        };
+        let fixed_requested = buffer_warning.is_none() && settings.buffer_frames.is_some();
+        let stream = match build(config, tx.clone(), free.clone()) {
+            Ok(stream) => stream,
+            Err(err) if fixed_requested => {
+                config.buffer_size = cpal::BufferSize::Default;
+                buffer_warning = Some(format!(
+                    "El búfer de entrada pedido no lo admite este dispositivo ({err}); se usa el tamaño por defecto."
+                ));
+                build(config, tx, free)?
+            }
+            Err(err) => return Err(err),
+        };
         let level = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let level_writer = level.clone();
         let peaks = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<f32>::new()));
@@ -381,6 +331,7 @@ impl Recorder {
             sample_rate,
             channels,
             device_name,
+            buffer_warning,
         })
     }
 
@@ -484,6 +435,20 @@ pub fn split_recording(
 
 const CAPTURE_FRAMES: usize = 2048;
 
+/// Instante real en que se capturó la muestra en `cursor`, a partir del retardo que cpal reporta
+/// entre "captura" y "callback" para este bloque. Pura para poder probarla sin dispositivo real:
+/// el resultado debe recuperar el mismo instante de inicio sin importar en qué bloque cuaje el
+/// aviso (`first_capture`). No cambiar esta cuenta sin volver a pasar esa prueba.
+fn capture_instant(
+    now: std::time::Instant,
+    callback_to_capture_delay: std::time::Duration,
+    cursor: usize,
+    input_rate: u32,
+) -> Option<std::time::Instant> {
+    let elapsed = std::time::Duration::from_secs_f64(cursor as f64 / input_rate as f64);
+    now.checked_sub(callback_to_capture_delay + elapsed)
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -510,9 +475,9 @@ where
                 if capture && !stamped && !data.is_empty() {
                     let stamp = info.timestamp();
                     if let Some(delay) = stamp.callback.checked_duration_since(stamp.capture) {
-                        let elapsed =
-                            std::time::Duration::from_secs_f64(cursor as f64 / input_rate as f64);
-                        if let Some(time) = std::time::Instant::now().checked_sub(delay + elapsed) {
+                        if let Some(time) =
+                            capture_instant(std::time::Instant::now(), delay, cursor, input_rate)
+                        {
                             if let Some(mut slot) = first_capture.try_lock() {
                                 *slot = Some(time);
                                 stamped = true;
@@ -521,6 +486,7 @@ where
                     }
                 }
                 if let Some(monitor) = &monitor {
+                    monitor.note_input_block(data.len() / channels);
                     for source in data.chunks_exact(channels) {
                         let mut frame = crate::monitor::InputFrame {
                             samples: [0.0; 64],
@@ -561,4 +527,33 @@ where
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_instant_recovers_the_same_real_start_whether_the_stamp_lands_on_the_first_block_or_a_later_one() {
+        // t0: instante real en que se capturó la muestra 0 de la toma. Si el aviso cuaja en el
+        // primer bloque que llega (lo normal), "ahora" es t0 + delay y cursor = 0. Si se retrasa a
+        // un bloque posterior (el primero llegó vacío, o no se pudo bloquear `first_capture`),
+        // "ahora" es t0 + cursor/frecuencia + delay: la cuenta debe seguir recuperando el mismo t0,
+        // sea cual sea el motivo del retraso (incluido un búfer de entrada mayor).
+        let t0 = std::time::Instant::now();
+        let rate = 48000u32;
+        let delay = std::time::Duration::from_millis(5);
+        let stamped_on_first_block = capture_instant(t0 + delay, delay, 0, rate).unwrap();
+        let cursor_at_later_stamp = 2048; // un bloque entero ya procesado antes de poder avisar
+        let elapsed =
+            std::time::Duration::from_secs_f64(cursor_at_later_stamp as f64 / rate as f64);
+        let stamped_on_a_later_block =
+            capture_instant(t0 + elapsed + delay, delay, cursor_at_later_stamp, rate).unwrap();
+        let diff = stamped_on_first_block.max(stamped_on_a_later_block)
+            - stamped_on_first_block.min(stamped_on_a_later_block);
+        assert!(
+            diff < std::time::Duration::from_micros(50),
+            "ambos deben recuperar el mismo instante real de inicio: diff={diff:?}"
+        );
+    }
 }
