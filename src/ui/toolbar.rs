@@ -30,6 +30,7 @@ pub enum ToolbarAction {
     ProjectInfo,
     Guide,
     About,
+    License,
     OpenRecent(usize),
     RecoverAutosave(usize),
     OpenDropped,
@@ -320,6 +321,10 @@ pub fn draw_toolbar(
                     }
                     if ui.button("Acerca de Rustbeat").clicked() {
                         action = ToolbarAction::About;
+                        ui.close();
+                    }
+                    if ui.button("Activar licencia").clicked() {
+                        action = ToolbarAction::License;
                         ui.close();
                     }
                 });
