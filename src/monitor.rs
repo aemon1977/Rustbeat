@@ -19,10 +19,16 @@ pub struct InputFrame {
 /// hace falta es re-muestrear según el llenado de la cola, no agrandar esta constante a ciegas.
 const DRIFT_MARGIN_FRAMES: usize = 256;
 
-/// Más del doble del peor caso sano (los dos bloques al máximo que ofrece la interfaz, 2048
-/// muestras) para que el recorte de `prepare()` siempre pueda disparar: si la capacidad del
-/// canal fuera menor que `healthy * 2`, el canal se saturaría antes (perdiendo muestras en vez
-/// de recortar la cola) y el retardo quedaría clavado cerca del límite del canal.
+/// Margen extra (histéresis) por encima de lo sano antes de recortar, para no recortar por
+/// fluctuaciones normales. Se SUMA, no se multiplica: si fuera un factor sobre lo sano (que ya
+/// crece con el búfer elegido), el peor caso antes de recortar crecería con el búfer en vez de
+/// quedarse acotado por una constante.
+const TRIM_HYSTERESIS_FRAMES: usize = 256;
+
+/// Bastante más que el peor caso antes de recortar (los dos bloques al máximo que ofrece la
+/// interfaz, 2048 muestras, más los dos márgenes) para que `prepare()` siempre pueda recortar: si
+/// la capacidad del canal fuera menor, el canal se saturaría antes (perdiendo muestras en vez de
+/// recortar la cola) y el retardo quedaría clavado cerca del límite del canal.
 const QUEUE_CAPACITY_FRAMES: usize = 16384;
 
 #[derive(Clone)]
@@ -100,7 +106,7 @@ impl MonitorReader {
     pub fn prepare(&mut self, output_block_frames: usize) {
         let input_block = self.input_block.load(Ordering::Relaxed).max(1) as usize;
         let healthy = input_block.max(output_block_frames) + DRIFT_MARGIN_FRAMES;
-        if self.rx.len() > healthy * 2 {
+        if self.rx.len() > healthy + TRIM_HYSTERESIS_FRAMES {
             while self.rx.len() > healthy {
                 if self.rx.try_recv().is_err() {
                     break;
@@ -221,8 +227,8 @@ mod tests {
     #[test]
     fn the_queue_still_trims_at_the_largest_buffer_the_ui_offers() {
         // Con bloques de 2048 muestras (el mayor que ofrece el diálogo de audio), el umbral de
-        // recorte (healthy * 2) debe seguir cabiendo bajo la capacidad del canal; si no, el canal
-        // se satura antes de poder recortar y el retardo queda clavado cerca del límite.
+        // recorte debe seguir cabiendo bajo la capacidad del canal; si no, el canal se satura
+        // antes de poder recortar y el retardo queda clavado cerca del límite.
         let (tx, mut rx) = bridge();
         tx.note_input_block(2048);
         for _ in 0..(QUEUE_CAPACITY_FRAMES + 1000) {
@@ -232,5 +238,35 @@ mod tests {
         let healthy = 2048 + DRIFT_MARGIN_FRAMES;
         assert_eq!(rx.rx.len(), healthy);
         assert_eq!(rx.queued_frames(), healthy);
+    }
+
+    #[test]
+    fn the_worst_case_before_trimming_does_not_grow_with_the_configured_buffer() {
+        // El hueco entre "sano" y "se recorta" (TRIM_HYSTERESIS_FRAMES) tiene que ser el mismo
+        // tanto con un búfer pequeño como con el mayor que ofrece la interfaz: si en vez de
+        // sumarse se multiplicara por "sano" (que ya crece con el búfer elegido), el peor caso
+        // antes de recortar crecería con el búfer en vez de quedarse acotado.
+        for block in [64usize, 2048] {
+            let (tx, mut rx) = bridge();
+            tx.note_input_block(block);
+            let healthy = block + DRIFT_MARGIN_FRAMES;
+            let right_at_the_edge = healthy + TRIM_HYSTERESIS_FRAMES;
+            for _ in 0..right_at_the_edge {
+                tx.send(frame(0.25, 48000));
+            }
+            rx.prepare(block);
+            assert_eq!(
+                rx.rx.len(),
+                right_at_the_edge,
+                "justo en el límite todavía no se recorta (bloque {block})"
+            );
+            tx.send(frame(0.25, 48000));
+            rx.prepare(block);
+            assert_eq!(
+                rx.rx.len(),
+                healthy,
+                "un paso por encima del límite sí se recorta, y siempre al mismo sitio (bloque {block})"
+            );
+        }
     }
 }
