@@ -62,6 +62,128 @@ fn sustain_holds_released_notes_and_releases_when_pedal_lifts() {
 }
 
 #[test]
+fn pedal_controls_note_off_can_be_turned_off_so_the_pedal_cc_is_not_intercepted() {
+    use crate::audio_settings::LiveMidiBehavior;
+    let (mut core, _) = synth();
+    core.handle_command(AudioCommand::SetMidiBehavior(LiveMidiBehavior {
+        pedal_controls_note_off: false,
+        ..Default::default()
+    }));
+    send(&mut core, &[0x90, 60, 100]);
+    assert!(render(&mut core, 4096) > 0.01);
+    send(&mut core, &[0xb0, 64, 127]);
+    send(&mut core, &[0x80, 60, 0]);
+    render(&mut core, 44100);
+    assert!(
+        render(&mut core, 4096) < 1e-6,
+        "con la opción desactivada, soltar la nota la corta aunque el pedal siga pisado"
+    );
+}
+
+#[test]
+fn omni_preview_channel_plays_each_rack_channel_by_note_index_instead_of_the_selected_one() {
+    use crate::audio_settings::LiveMidiBehavior;
+    let (mut core, _first) = synth();
+    let second = core.project.add_channel_synth("3xOsc Sub");
+    // La seleccionada (B) está a volumen 0: si algo suena es porque de verdad sonó la otra (A),
+    // no la seleccionada, sin tener que mirar los índices internos del motor de audio. `muted` no
+    // sirve aquí: solo afecta a la reproducción del patrón, no a la previsualización en vivo.
+    core.project.channels.iter_mut().find(|c| c.id == second).unwrap().volume = 0.0;
+    core.project.selected_channel_id = second.clone();
+    core.handle_command(AudioCommand::SetMidiBehavior(LiveMidiBehavior {
+        omni_preview_channel: 2, // canal humano 2 = canal MIDI crudo 1
+        ..Default::default()
+    }));
+    // Canal crudo 0 (no es el de Omni Preview): sigue tocando la seleccionada (B, silenciada).
+    send(&mut core, &[0x90, 60, 100]);
+    assert!(
+        render(&mut core, 4096) < 1e-6,
+        "fuera del canal de Omni Preview, debe seguir sonando (o no) el canal seleccionado"
+    );
+    // Canal crudo 1 (el de Omni Preview), Do4 = nota 60 = índice 0 = canal A (sin silenciar).
+    send(&mut core, &[0x91, 60, 100]);
+    assert!(
+        render(&mut core, 4096) > 0.01,
+        "en el canal de Omni Preview, la nota debe tocar el canal del Rack de su mismo índice"
+    );
+    // Un canal con un índice no nulo: la tecla solo elige QUÉ canal suena, no a qué tono — si no,
+    // cada pad sonaría transportado según su índice en vez de en su tono natural (Do4).
+    let third = core.project.add_channel_synth("3xOsc Sub");
+    let index = core.project.channels.len() - 1;
+    let key = 60 + index as i32;
+    send(&mut core, &[0x91, key as u8, 100]);
+    let voice = core
+        .synth_voices
+        .iter()
+        .find(|v| v.channel_id == third)
+        .expect("la tecla de su índice debe disparar el nuevo canal del Rack");
+    assert_eq!(
+        voice.source_note, 60,
+        "Omni Preview no debe transportar el tono según la tecla pulsada"
+    );
+    // Soltar esa misma tecla física debe soltar la voz, aunque suene en un tono distinto (60) del
+    // de la tecla (`release_midi_key` debe usar el tono guardado en la ruta, no la tecla).
+    send(&mut core, &[0x81, key as u8, 0]);
+    render(&mut core, 4096 * 20);
+    assert!(
+        !core.synth_voices.iter().any(|v| v.channel_id == third),
+        "soltar la tecla debe liberar y acabar extinguiendo la voz del canal que disparó"
+    );
+}
+
+#[test]
+fn generator_mute_channel_toggles_the_channel_at_note_index_from_c4() {
+    use crate::audio_settings::LiveMidiBehavior;
+    let (mut core, _) = synth();
+    core.handle_command(AudioCommand::SetMidiBehavior(LiveMidiBehavior {
+        generator_mute_channel: 10, // canal humano 10 = canal MIDI crudo 9
+        ..Default::default()
+    }));
+    assert!(!core.project.channels[0].muted);
+    send(&mut core, &[0x99, 60, 100]); // Do4 = nota 60 = canal 0 del Rack
+    assert!(core.project.channels[0].muted, "la nota debe silenciar el canal");
+    send(&mut core, &[0x89, 60, 0]);
+    assert!(
+        core.project.channels[0].muted,
+        "sin «Toggle on Release», soltar la nota no debe revertirlo"
+    );
+    send(&mut core, &[0x99, 60, 100]);
+    assert!(!core.project.channels[0].muted, "una segunda pulsación lo revierte");
+
+    core.handle_command(AudioCommand::SetMidiBehavior(LiveMidiBehavior {
+        generator_mute_channel: 10,
+        toggle_on_release: true,
+        ..Default::default()
+    }));
+    send(&mut core, &[0x99, 60, 100]);
+    assert!(core.project.channels[0].muted);
+    send(&mut core, &[0x89, 60, 0]);
+    assert!(
+        !core.project.channels[0].muted,
+        "con «Toggle on Release», soltar la nota revierte el silenciado"
+    );
+}
+
+#[test]
+fn marker_jump_channel_seeks_to_the_marker_at_note_index_from_c4() {
+    use crate::audio_settings::LiveMidiBehavior;
+    let (mut core, _) = synth();
+    core.project.markers.push((0.0, "A".into()));
+    core.project.markers.push((32.0, "B".into()));
+    core.handle_command(AudioCommand::SetMidiBehavior(LiveMidiBehavior {
+        marker_jump_channel: 10, // canal humano 10 = canal MIDI crudo 9
+        ..Default::default()
+    }));
+    core.playhead_step = 999.0;
+    send(&mut core, &[0x99, 61, 100]); // Do#4 = nota 61 = segundo marcador ("B")
+    assert_eq!(core.playhead_step, 32.0);
+    send(&mut core, &[0x99, 60, 100]); // Do4 = nota 60 = primer marcador ("A")
+    assert_eq!(core.playhead_step, 0.0);
+    send(&mut core, &[0x99, 70, 100]); // sin marcador en ese índice: no hace nada
+    assert_eq!(core.playhead_step, 0.0);
+}
+
+#[test]
 fn releasing_a_note_targets_its_original_channel_after_selection_changes() {
     let (mut core, first) = synth();
     send(&mut core, &[0x90, 60, 100]);

@@ -123,6 +123,14 @@ impl StereoDelay {
     pub fn has_pending(&self) -> bool {
         self.nonzero > 0
     }
+    /// Vacía la línea en el sitio (sin tocar su longitud ni reservar memoria nueva): válido en
+    /// el hilo de audio, a diferencia de volver a `Default::default()` (que al perder la longitud
+    /// fuerza una reserva nueva en la siguiente llamada a `set_length`).
+    pub fn reset(&mut self) {
+        self.data.fill([0.0; 2]);
+        self.position = 0;
+        self.nonzero = 0;
+    }
     pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
         if self.data.is_empty() {
             return input;

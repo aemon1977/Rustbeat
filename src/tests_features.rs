@@ -254,21 +254,21 @@ fn midi_export_import_roundtrip() {
 fn midi_messages_are_parsed() {
     assert_eq!(
         parse_midi(&[0x90, 60, 127]),
-        Some(MidiNote {
+        Some(MidiNote { channel: 0,
             note: 60,
             velocity: 1.0
         })
     );
     assert_eq!(
         parse_midi(&[0x80, 60, 40]),
-        Some(MidiNote {
+        Some(MidiNote { channel: 0,
             note: 60,
             velocity: 0.0
         })
     );
     assert_eq!(
         parse_midi(&[0x93, 60, 0]),
-        Some(MidiNote {
+        Some(MidiNote { channel: 3,
             note: 60,
             velocity: 0.0
         })
@@ -279,7 +279,7 @@ fn midi_messages_are_parsed() {
 #[test]
 fn midi_note_sounds_on_selected_channel() {
     let mut core = AudioCore::new(44100.0, ProjectState::new_trap_demo());
-    core.handle_command(AudioCommand::MidiNote(MidiNote {
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
         note: 60,
         velocity: 0.9,
     }));
@@ -390,7 +390,7 @@ fn slices_play_different_parts() {
     s.slices = 2;
     let level = |note| {
         let mut core = AudioCore::new(44100.0, p.clone());
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note,
             velocity: 1.0,
         }));
@@ -451,14 +451,14 @@ fn midi_hardware_path() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     let ui: Vec<MidiNote> = hub.events.try_iter().collect();
     assert!(
-        ui.contains(&MidiNote {
+        ui.contains(&MidiNote { channel: 0,
             note: 64,
             velocity: 1.0
         }),
         "{ui:?}"
     );
     assert!(
-        ui.contains(&MidiNote {
+        ui.contains(&MidiNote { channel: 0,
             note: 64,
             velocity: 0.0
         }),
@@ -468,6 +468,64 @@ fn midi_hardware_path() {
         rx.try_iter()
             .any(|c| matches!(c, AudioCommand::MidiInput(n) if n.data1 == 64))
     );
+}
+
+/// Comprueba el reloj MIDI maestro contra el mismo puerto ALSA "Midi Through" que usa
+/// `midi_hardware_path`: como es un puerto de paso, lo que `MasterSyncSender` manda por él se
+/// puede leer de vuelta conectándose a él como entrada.  cargo test -- --ignored master_sync_hardware
+#[test]
+#[ignore]
+fn master_sync_hardware_path() {
+    use crate::audio::AudioTelemetry;
+    use crate::midi_sync::MasterSyncSender;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    const PORT: &str = "Midi Through:Midi Through Port-0 14:0";
+    let midi_in = midir::MidiInput::new("rustbeat-test").unwrap();
+    let port = midi_in
+        .ports()
+        .into_iter()
+        .find(|p| midi_in.port_name(p).as_deref() == Ok(PORT))
+        .expect("necesita el puerto ALSA \"Midi Through\"");
+    let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let received_cb = received.clone();
+    let _conn = midi_in
+        .connect(
+            &port,
+            "rustbeat-test-in",
+            move |_, msg, _| received_cb.lock().unwrap().extend_from_slice(msg),
+            (),
+        )
+        .unwrap();
+
+    let telemetry = Arc::new(AudioTelemetry::new("test".into()));
+    let sender = MasterSyncSender::start(PORT, telemetry.clone(), false, 0.0)
+        .expect("no se pudo abrir el puerto de salida");
+
+    telemetry.is_playing.store(true, Ordering::Relaxed);
+    // Avanza la posición como lo haría el motor de audio, buffer a buffer: cada paso son 6 ticks
+    // (24 ticks/negra, 4 pasos/negra), así que 40 pasos deberían mandar ~235 ticks en total. Con
+    // el umbral de "esto es un seek" puesto demasiado bajo, cada paso se confundiría con un seek
+    // y solo llegarían unos 40 (uno por paso) en vez de los ~235 reales: por eso el umbral importa
+    // y por eso la comprobación de abajo pide bastante más de 40.
+    for step in 0..40 {
+        telemetry.playhead_step_bits.store((step as f32).to_bits(), Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    telemetry.is_playing.store(false, Ordering::Relaxed);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    drop(sender);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let bytes = received.lock().unwrap().clone();
+    assert!(bytes.first() == Some(&0xfa), "debe empezar con Start (0xFA): {bytes:?}");
+    assert!(
+        bytes.iter().filter(|&&b| b == 0xf8).count() >= 200,
+        "no deben perderse ticks por confundir el avance normal con un seek: {bytes:?}"
+    );
+    assert!(bytes.last() == Some(&0xfc), "debe acabar con Stop (0xFC): {bytes:?}");
 }
 
 /// Graba 3 s de la entrada indicada por PIPEWIRE_NODE (usar una salida virtual, no el micrófono)
@@ -1198,7 +1256,7 @@ fn fm_synth_adds_sidebands_and_releases() {
             o.sustain = 1.0;
         }
         let mut core = AudioCore::new(44100.0, p);
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note: 69,
             velocity: 1.0,
         }));
@@ -1208,7 +1266,7 @@ fn fm_synth_adds_sidebands_and_releases() {
         let found = (2..spectrum.len() - 2)
             .filter(|&i| spectrum[i] > -45.0 && (i - 2..=i + 2).all(|j| spectrum[j] <= spectrum[i]))
             .count();
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note: 69,
             velocity: 0.0,
         }));
@@ -1807,12 +1865,12 @@ fn clap_instrument_plays_releases_and_exports() {
         };
         // nota en directo: suena y al soltar se apaga
         let (mut core, rack) = load(&p);
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note: 48,
             velocity: 0.9,
         }));
         let playing = energy(&render(&mut core, 8192));
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note: 48,
             velocity: 0.0,
         }));
@@ -1823,7 +1881,7 @@ fn clap_instrument_plays_releases_and_exports() {
         assert!(playing > 0.003, "{wanted} no suena");
         assert!(after < playing * 0.05, "{wanted} se queda sonando");
         // Detener no deja notas colgadas
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note: 52,
             velocity: 0.9,
         }));
@@ -1859,6 +1917,212 @@ fn clap_instrument_plays_releases_and_exports() {
             "{wanted} no sale en la exportación"
         );
     }
+}
+
+/// CLAP_PATH=carpeta con Nekobi.clap; cargo test -- --ignored reset_plugins_on_transport --nocapture
+#[test]
+fn reset_plugins_on_transport_kills_voices_on_play() {
+    own_process!(&["Nekobi.clap"]);
+    let found = crate::clap_host::scan();
+    let info = found
+        .iter()
+        .find(|p| p.instrument && p.name == "Nekobi")
+        .expect("falta Nekobi");
+    let plugin = crate::clap_host::new_instrument(info, 44100.0).unwrap();
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    let id = p.add_channel_clap(plugin);
+    let load = |p: &ProjectState, reset_on_transport: bool| {
+        let mut rack = crate::clap_host::Rack::default();
+        let mut core = AudioCore::new(44100.0, p.clone());
+        core.reset_plugins_on_transport = reset_on_transport;
+        let (list, errors) = rack.missing_instruments(&p.channels, 44100.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        for (channel, instrument) in list {
+            core.handle_command(AudioCommand::AddInstrument(channel, Box::new(instrument)));
+        }
+        (core, rack)
+    };
+    // Sin el ajuste: pulsar Play no corta la nota que está sonando.
+    let (mut core, rack) = load(&p, false);
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0, note: 48, velocity: 0.9 }));
+    render(&mut core, 4096);
+    core.handle_command(AudioCommand::Play);
+    let still_sounding = energy(&render(&mut core, 4096));
+    assert!(still_sounding > 0.003, "sin el ajuste, Play no debería cortar la nota");
+    assert_eq!(core.instruments[&id].held_notes(), 1, "sin el ajuste, la nota sigue registrada");
+    drop(core);
+    drop(rack);
+    // Con el ajuste activado: pulsar Play reinicia el plugin, así que Rustbeat ya no lo considera
+    // sonando una nota (el silencio real que produzca de más depende del propio plugin: el reset
+    // de CLAP garantiza que el host olvide la nota, no que el plugin corte su envolvente al instante).
+    let (mut core, rack) = load(&p, true);
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0, note: 48, velocity: 0.9 }));
+    render(&mut core, 4096);
+    assert_eq!(core.instruments[&id].held_notes(), 1);
+    core.handle_command(AudioCommand::Play);
+    assert_eq!(core.instruments[&id].held_notes(), 0, "«Reiniciar plugins en transporte» debe soltar las notas");
+    render(&mut core, 44100 * 4);
+    let after_reset = energy(&render(&mut core, 4096));
+    println!("sonando antes del reset: {still_sounding:.5}, tras el reset y 4s: {after_reset:.5}");
+    assert!(after_reset < still_sounding * 0.05, "con el ajuste, Play debería acabar cortando la nota");
+    drop(core);
+    drop(rack);
+}
+
+/// El manual de FL dice que «Reset plugins on transport» salta con «start/stop, moving the song
+/// position marker», no solo al arrancar: comprueba que Detener y Saltar también lo disparan.
+#[test]
+fn reset_plugins_on_transport_also_fires_on_stop_and_seek() {
+    own_process!(&["Nekobi.clap"]);
+    let found = crate::clap_host::scan();
+    let info = found.iter().find(|p| p.instrument && p.name == "Nekobi").expect("falta Nekobi");
+    let plugin = crate::clap_host::new_instrument(info, 44100.0).unwrap();
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    let id = p.add_channel_clap(plugin);
+    let load = |p: &ProjectState| {
+        let mut rack = crate::clap_host::Rack::default();
+        let mut core = AudioCore::new(44100.0, p.clone());
+        core.reset_plugins_on_transport = true;
+        let (list, errors) = rack.missing_instruments(&p.channels, 44100.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        for (channel, instrument) in list {
+            core.handle_command(AudioCommand::AddInstrument(channel, Box::new(instrument)));
+        }
+        (core, rack)
+    };
+    // Detener
+    let (mut core, rack) = load(&p);
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0, note: 48, velocity: 0.9 }));
+    render(&mut core, 4096);
+    assert_eq!(core.instruments[&id].held_notes(), 1);
+    core.handle_command(AudioCommand::Stop);
+    assert_eq!(core.instruments[&id].held_notes(), 0, "Detener también debe soltar las notas");
+    drop(core);
+    drop(rack);
+    // Saltar a otro punto
+    let (mut core, rack) = load(&p);
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0, note: 48, velocity: 0.9 }));
+    render(&mut core, 4096);
+    assert_eq!(core.instruments[&id].held_notes(), 1);
+    core.handle_command(AudioCommand::SeekStep(32.0));
+    assert_eq!(core.instruments[&id].held_notes(), 0, "Saltar también debe soltar las notas");
+    drop(core);
+    drop(rack);
+}
+
+/// Lo mismo que `reset_plugins_on_transport_kills_voices_on_play` pero con el plugin en un
+/// proceso aparte (`RUSTBEAT_ISOLATE=1`, el modo por defecto fuera de los tests): comprueba que
+/// la orden de reset realmente cruza la tubería hasta el hijo, no solo que compila.
+#[cfg(unix)]
+#[test]
+fn reset_plugins_on_transport_reaches_the_remote_plugin_host() {
+    own_process!(&["Nekobi.clap"]);
+    // SAFETY: el test se ejecuta solo en su propio proceso (own_process!) y nadie más lee esto a la vez
+    unsafe { std::env::set_var("RUSTBEAT_ISOLATE", "1") };
+    let found = crate::clap_host::scan();
+    let info = found
+        .iter()
+        .find(|p| p.instrument && p.name == "Nekobi")
+        .expect("falta Nekobi");
+    let plugin = crate::clap_host::new_instrument(info, 44100.0).unwrap();
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    let id = p.add_channel_clap(plugin);
+    let mut rack = crate::clap_host::Rack::default();
+    let mut core = AudioCore::new(44100.0, p.clone());
+    core.reset_plugins_on_transport = true;
+    let (list, errors) = rack.missing_instruments(&p.channels, 44100.0);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (channel, instrument) in list {
+        core.handle_command(AudioCommand::AddInstrument(channel, Box::new(instrument)));
+    }
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0, note: 48, velocity: 0.9 }));
+    render(&mut core, 4096);
+    assert_eq!(core.instruments[&id].held_notes(), 1);
+    core.handle_command(AudioCommand::Play);
+    render(&mut core, 4096);
+    assert_eq!(
+        core.instruments[&id].held_notes(),
+        0,
+        "el reset debe llegar al proceso remoto y que confirme la nota soltada"
+    );
+    drop(core);
+    drop(rack);
+    unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
+}
+
+#[test]
+fn play_truncated_notes_on_transport_triggers_notes_already_sounding_at_seek() {
+    let mut p = ProjectState::new_empty();
+    let id = p.add_channel_synth(SynthParams::PRESETS[0]);
+    p.active_pattern_mut().unwrap().length_steps = 32;
+    p.active_pattern_mut().unwrap().channels.get_mut(&id).unwrap().notes = vec![NoteEvent {
+        id: 1,
+        pitch: 60,
+        start_step: 0.0,
+        duration_steps: 16.0,
+        velocity: 0.9,
+        pan: 0.0,
+        slide: false,
+    }];
+    // sin el ajuste (lo de siempre): saltar a mitad de una nota que ya sonaba no la dispara.
+    let mut core = AudioCore::new(44100.0, p.clone());
+    core.handle_command(AudioCommand::SeekStep(8.0));
+    core.handle_command(AudioCommand::Play);
+    assert!(
+        energy(&render(&mut core, 4096)) < 1e-6,
+        "sin el ajuste no debería sonar la nota truncada"
+    );
+    // con el ajuste activado: la dispara con lo que le queda.
+    let mut core = AudioCore::new(44100.0, p);
+    core.play_truncated_notes_on_transport = true;
+    core.handle_command(AudioCommand::SeekStep(8.0));
+    core.handle_command(AudioCommand::Play);
+    assert!(
+        energy(&render(&mut core, 4096)) > 0.001,
+        "con el ajuste debería sonar la nota truncada"
+    );
+}
+
+/// Confirma que el reset también llega a un EFECTO (no solo a un instrumento) en un proceso
+/// aparte: con una reverb de verdad, deja que se forme cola y comprueba que el reset la corta.
+#[cfg(unix)]
+#[test]
+fn reset_plugins_on_transport_silences_a_remote_effects_reverb_tail() {
+    own_process!(&["RoomReverb.clap"]);
+    // SAFETY: el test se ejecuta solo en su propio proceso (own_process!) y nadie más lee esto a la vez
+    unsafe { std::env::set_var("RUSTBEAT_ISOLATE", "1") };
+    let found = crate::clap_host::scan();
+    let info = found.iter().find(|p| p.name.contains("Room")).expect("falta Dragonfly Room Reverb").clone();
+    let fx = crate::clap_host::new_effect(900, &info, 44100.0).unwrap();
+    let mut p = ProjectState::new_empty();
+    p.add_channel_synth(SynthParams::PRESETS[0]);
+    p.mixer_tracks[0].effects.push(fx);
+    let mut rack = crate::clap_host::Rack::default();
+    let mut core = AudioCore::new(44100.0, p.clone());
+    core.reset_plugins_on_transport = true;
+    for (c, i) in rack.missing_instruments(&p.channels, 44100.0).0 {
+        core.handle_command(AudioCommand::AddInstrument(c, Box::new(i)));
+    }
+    for (fx_id, proc_) in rack.missing(&p.mixer_tracks, 44100.0).0 {
+        core.handle_command(AudioCommand::AddPlugin(fx_id, Box::new(proc_)));
+    }
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0, note: 60, velocity: 0.9 }));
+    render(&mut core, 8192);
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0, note: 60, velocity: 0.0 }));
+    render(&mut core, 8192);
+    let tail_before = energy(&render(&mut core, 8192));
+    assert!(tail_before > 0.0001, "hace falta cola de reverb para la prueba: {tail_before:.6}");
+    core.handle_command(AudioCommand::Play);
+    render(&mut core, 8192); // deja que el CMD_RESET llegue al proceso remoto y vuelva la respuesta
+    let tail_after = energy(&render(&mut core, 8192));
+    assert!(
+        tail_after < tail_before * 0.1,
+        "el reset debería cortar la cola de la reverb: antes {tail_before:.6}, después {tail_after:.6}"
+    );
+    unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
 }
 
 #[test]
@@ -1960,7 +2224,7 @@ fn clap_state_survives_save_and_reload() {
         core.handle_command(AudioCommand::AddPlugin(fx, Box::new(proc_)));
     }
     // los valores llegan al plugin al procesar audio
-    core.handle_command(AudioCommand::MidiNote(MidiNote {
+    core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
         note: 48,
         velocity: 0.8,
     }));
@@ -2399,13 +2663,13 @@ fn vst3_instruments_play_release_restore_export_and_open_editors() {
         for (channel, instrument) in instruments {
             core.handle_command(AudioCommand::AddInstrument(channel, Box::new(instrument)));
         }
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note: 48,
             velocity: 0.9,
         }));
         let playing = energy(&render(&mut core, 8192));
         assert!(playing > 0.001, "{name} no suena: {playing}");
-        core.handle_command(AudioCommand::MidiNote(MidiNote {
+        core.handle_command(AudioCommand::MidiNote(MidiNote { channel: 0,
             note: 48,
             velocity: 0.0,
         }));

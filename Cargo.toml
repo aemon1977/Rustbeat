@@ -28,12 +28,18 @@ x11rb = "0.13"
 libc = "0.2"
 vst3-host = { version = "=0.11.1", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Para el botón "Mostrar panel ASIO": una dependencia directa, aparte de la que ya trae cpal/asio
+# por su cuenta, pero resuelta al mismo [patch.crates-io] de abajo, así que cargo las une en una
+# sola copia y comparten el driver global que cargue cpal. Opcional: solo entra con la feature "asio".
+asio-sys = { version = "0.4.0", optional = true }
+
 [features]
 # Apagada por defecto: necesita LLVM/Clang y un compilador de C++ cruzado para compilar (descarga
 # el SDK de Steinberg la primera vez, o usa CPAL_ASIO_DIR si ya está puesto). Ver notas en
 # preferred_host (audio_settings.rs): nunca se activa sola, hay que pedirlo en Ajustes de audio.
 # Solo tiene sentido en Windows.
-asio = ["cpal/asio"]
+asio = ["cpal/asio", "dep:asio-sys"]
 
 [patch.crates-io]
 # asio-sys 0.4.0 no compila contra el SDK de Steinberg actual (2.3.5): a create_lib() y

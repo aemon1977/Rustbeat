@@ -206,6 +206,19 @@ impl Effect {
         self.transport = Some(transport);
     }
 
+    /// Aproxima el reset de CLAP («Reiniciar plugins en transporte»): este host VST3 no expone un
+    /// reset directo, así que para-y-arranca el procesado, que es la señal estándar de VST3 para
+    /// avisar de una discontinuidad en el audio. No garantiza limpiar el estado interno en todos
+    /// los plugins (depende de que el propio plugin lo haga al recibir esa señal), a diferencia del
+    /// reset real de CLAP.
+    pub fn reset(&mut self) {
+        if let Some(mut plugin) = self.control.plugin.try_lock() {
+            let _ = plugin.stop_processing();
+            let _ = plugin.start_processing();
+        }
+        self.sent.clear();
+    }
+
     pub fn control(&self) -> Control {
         self.control.clone()
     }
@@ -416,6 +429,14 @@ impl Instrument {
     }
     pub fn held_notes(&self) -> usize {
         self.held.len()
+    }
+    /// Reinicia el plugin («Reiniciar plugins en transporte»). Suelta las notas con un note-off
+    /// real (no solo `held.clear()`), por si el reset de `Effect` no corta la voz de golpe; no
+    /// vacía `events` para no perder note-offs ya encolados (p. ej. de un Stop justo antes).
+    pub fn reset(&mut self) {
+        self.release_all();
+        self.effect.reset();
+        self.output = [[0.0; BLOCK]; 2];
     }
     pub fn render(&mut self, reference: &PluginRef, frames: usize) -> &[[f32; BLOCK]; 2] {
         let frames = frames.min(BLOCK);

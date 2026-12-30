@@ -28,6 +28,7 @@ mod latency;
 mod license;
 mod instrument;
 mod midi_control;
+mod midi_sync;
 mod model;
 mod monitor;
 mod native_params;
@@ -61,6 +62,17 @@ use ui::playlist::{PlaylistUiState, draw_playlist};
 use ui::plugin_window::draw_plugin_window;
 use ui::theme::{BG_DESKTOP, apply_fl_theme};
 use ui::toolbar::{ToolbarAction, WindowVisibility, draw_toolbar, handle_global_shortcuts};
+
+/// Transporte pedido por el reloj MIDI externo, diferido por `external_sync_offset_ms`.
+#[derive(Clone, Copy)]
+enum ExternalSyncAction {
+    /// 0xFA: desde el principio.
+    Start,
+    /// 0xFB: seguir donde estaba.
+    Continue,
+    /// 0xFC.
+    Stop,
+}
 
 struct FlRustStudioApp {
     project: ProjectState,
@@ -103,7 +115,7 @@ struct FlRustStudioApp {
     last_workspace_size: Option<egui::Vec2>,
     theme_applied: bool,
     midi: input::MidiHub,
-    held_midi: HashMap<i32, (f32, f32, String)>,
+    held_midi: HashMap<i32, (f32, f32, String, i32)>,
     /// Por nota MIDI sujeta: paso del cabezal al pulsarla y cambios de bend recibidos (paso, semitonos)
     held_bend: HashMap<i32, (f32, [Vec<(f32, f32)>; 3])>,
     recorder: Option<AudioTake>,
@@ -115,6 +127,28 @@ struct FlRustStudioApp {
     monitor_all_sent: Option<bool>,
     midi_learn: Option<model::AutoTarget>,
     midi_links_open: bool,
+    /// Candidato detectado mientras se "aprende" un vínculo con «Auto aceptar controlador»
+    /// desactivado: en vez de vincularlo en cuanto llega, espera a que el usuario lo confirme.
+    midi_learn_candidate: Option<(u8, midi_control::MidiSource, f32)>,
+    /// Objetivos cuyo control físico ya alcanzó el valor actual del parámetro, con «Pickup»
+    /// activado (hasta entonces, moverlo no hace nada: evita el salto brusco al coger un fader
+    /// que no está donde quedó el parámetro). Guarda, por objetivo, el último valor normalizado
+    /// escrito: en cuanto el valor leído deja de coincidir con ese (automatización, otro control,
+    /// un proyecto nuevo), `apply_binding_with_pickup` lo rearma solo sin más que hacer aquí.
+    pickup_caught_up: Vec<(model::AutoTarget, f32)>,
+    /// Copia en memoria de `audio_settings::Settings::load().midi`, para no leer el disco cada
+    /// frame: el diálogo la actualiza aquí cuando cambia algo (`Dialog::take_midi_changed`).
+    live_midi: audio_settings::MidiSettings,
+    external_sync_last_tick: Option<std::time::Instant>,
+    /// Media móvil del intervalo entre ticks de reloj MIDI externo (segundos), para estimar BPM.
+    external_sync_interval_ema: Option<f32>,
+    /// Transporte diferido por el desfase de "Sincronización externa" (ver `ExternalSyncAction`).
+    external_sync_pending: Vec<(std::time::Instant, ExternalSyncAction)>,
+    /// Para el "Estado" de la pestaña MIDI.
+    external_sync_status: String,
+    /// Hilo que manda reloj/transporte MIDI al dispositivo de salida elegido, mientras
+    /// "Enviar master sync" esté activado. Se recrea cuando cambia el dispositivo o el ajuste.
+    master_sync: Option<midi_sync::MasterSyncSender>,
     project_info_open: bool,
     guide_open: bool,
     about_open: bool,
@@ -125,6 +159,12 @@ struct FlRustStudioApp {
     cc_decoder: midi_control::ControlDecoder,
     param_decoder: midi_control::ParamDecoder,
     was_playing: bool,
+    /// «Cierre automático»: si el dispositivo de audio está soltado ahora mismo porque la ventana
+    /// perdió el foco (para que otro programa pueda usarlo mientras tanto); se reabre al recuperarlo.
+    audio_released_for_focus: bool,
+    /// Copia en memoria de `Settings::auto_close`, refrescada en cada `restart_audio()`: evita
+    /// leer el fichero de preferencias en cada fotograma solo para mirar un booleano.
+    auto_close_enabled: bool,
     /// (EQ abierto, nodo que se está arrastrando)
     eq_window: (Option<u64>, Option<usize>),
     last_expanded_fx: Option<u64>,
@@ -164,7 +204,42 @@ impl FlRustStudioApp {
         if std::env::var_os("RUSTBEAT_RECOVERED").is_some() {
             app.recover_after_crash();
         }
+        app.apply_live_midi_settings(app.live_midi.clone());
         app
+    }
+
+    /// Aplica los ajustes de la pestaña MIDI que no están ya aplicados: al arrancar, al guardar
+    /// desde el diálogo, y al reiniciar el audio (que vuelve a cargar `Settings` de disco).
+    fn apply_live_midi_settings(&mut self, settings: audio_settings::MidiSettings) {
+        self.audio
+            .send(AudioCommand::SetMidiBehavior((&settings).into()));
+        let ports_before = self.midi.ports.clone();
+        self.midi.rescan(
+            self.audio.tx.clone(),
+            &settings.input_enabled,
+            settings.external_sync_device.as_deref(),
+        );
+        // Si un controlador que estaba conectado deja de estarlo (desactivado o desenchufado), no
+        // dejes notas suyas colgadas para siempre.
+        if ports_before.iter().any(|p| !self.midi.ports.contains(p)) {
+            self.audio.send(AudioCommand::Panic);
+            self.held_midi.clear();
+        }
+        self.master_sync = None; // primero suelta el puerto anterior, si lo había
+        if settings.send_master_sync {
+            if let Some(device) = &settings.output_device {
+                self.master_sync = midi_sync::MasterSyncSender::start(
+                    device,
+                    self.audio.telemetry.clone(),
+                    settings.send_all_notes_off,
+                    settings.master_sync_offset_ms,
+                );
+                if self.master_sync.is_none() {
+                    self.hint = format!("No se pudo abrir «{device}» para la sincronización maestra MIDI.");
+                }
+            }
+        }
+        self.live_midi = settings;
     }
 
     /// Tras un cierre inesperado: abre el autoguardado más reciente y avisa
@@ -200,6 +275,14 @@ impl FlRustStudioApp {
             monitor_all_sent: None,
             midi_learn: None,
             midi_links_open: false,
+            midi_learn_candidate: None,
+            pickup_caught_up: Vec::new(),
+            live_midi: audio_settings::Settings::load().midi,
+            external_sync_last_tick: None,
+            external_sync_interval_ema: None,
+            external_sync_pending: Vec::new(),
+            external_sync_status: "Inactivo".into(),
+            master_sync: None,
             project_info_open: false,
             guide_open: !audio_settings::Settings::load().guide_seen,
             about_open: false,
@@ -210,6 +293,8 @@ impl FlRustStudioApp {
             cc_decoder: Default::default(),
             param_decoder: Default::default(),
             was_playing: false,
+            audio_released_for_focus: false,
+            auto_close_enabled: audio_settings::Settings::load().auto_close,
             eq_window: (None, None),
             last_expanded_fx: None,
             project_path: None,
@@ -413,23 +498,16 @@ impl FlRustStudioApp {
                     midi_control::MidiSource::Cc(controller) => !midi_control::is_param_protocol_cc(controller),
                     midi_control::MidiSource::Nrpn(_) => true,
                 };
-                if let Some(target) = self.midi_learn.take_if(|_| learnable) {
-                    let what = match source {
-                        midi_control::MidiSource::Cc(controller) => {
-                            self.project.bind_midi(channel, controller, target.clone());
-                            format!("CC {controller}")
-                        }
-                        midi_control::MidiSource::Nrpn(number) => {
-                            self.project.bind_nrpn(channel, number, target.clone());
-                            format!("NRPN {number}")
-                        }
-                    };
-                    self.hint = format!(
-                        "Vinculado: {} → canal MIDI {}, {what}",
-                        self.project.automation_label(&target),
-                        channel + 1
-                    );
-                    *sync_needed = true;
+                if learnable && self.midi_learn.is_some() {
+                    if self.live_midi.auto_accept_controller {
+                        let target = self.midi_learn.take().expect("is_some comprobado arriba");
+                        self.bind_midi_learn_target(target, channel, source);
+                        *sync_needed = true;
+                    } else {
+                        // Espera a que el usuario confirme desde la ventana "Aprender controlador
+                        // MIDI" en vez de vincular en cuanto llega el primer control que encaja.
+                        self.midi_learn_candidate = Some((channel, source, fraction));
+                    }
                 }
                 let bindings: Vec<_> = self
                     .project
@@ -438,33 +516,139 @@ impl FlRustStudioApp {
                     .filter(|b| b.matches(channel, source))
                     .cloned()
                     .collect();
-                if recording {
-                    for binding in &bindings {
-                        self.midi_automation.record(
-                            &mut self.project,
-                            binding.target.clone(),
-                            step,
-                            binding.normalized_fraction(fraction),
-                        );
-                    }
-                    if !bindings.is_empty() {
+                for binding in &bindings {
+                    let normalized = binding.normalized_fraction(fraction);
+                    // El pickup puede bloquear la escritura: solo se graba lo que de verdad va a
+                    // aplicarse (si no, el patrón se acordaría de un salto que nunca sonó), y hay
+                    // que decidirlo ANTES de escribir, porque `record`/`add_automation_clip`
+                    // arrancan el clip en el valor previo al movimiento, no en el nuevo.
+                    let will_apply = self.project.pickup_allows(
+                        &binding.target,
+                        normalized,
+                        self.live_midi.pickup,
+                        &self.pickup_caught_up,
+                    );
+                    if will_apply && recording {
                         self.windows.playlist = true;
+                        self.midi_automation
+                            .record(&mut self.project, binding.target.clone(), step, normalized);
                     }
-                }
-                if self.project.apply_midi_source(channel, source, fraction) {
-                    self.check_changes = true;
-                    if recording {
-                        *sync_needed = true;
+                    if self.project.apply_binding_with_pickup(
+                        &binding.target,
+                        normalized,
+                        self.live_midi.pickup,
+                        &mut self.pickup_caught_up,
+                    ) {
+                        self.check_changes = true;
+                        // El motor de audio aplica el mismo CC por su cuenta directamente desde el
+                        // MIDI crudo (ver `AudioCore::handle_midi`), así que el sonido ya está bien
+                        // sin sincronizar; pero si un `SyncProject` llega a mitad de gesto, puede
+                        // dejar en el audio una copia vieja del valor cuyo pickup decida distinto
+                        // del de aquí (uno bloquea, el otro no) y nada lo corrige después. Al
+                        // grabar ya hace falta sincronizar por la automatización en sí.
+                        if recording || self.live_midi.pickup {
+                            *sync_needed = true;
+                        }
+                        self.last_wheel = Some(std::time::Instant::now());
                     }
-                    self.last_wheel = Some(std::time::Instant::now());
                 }
             }
         }
     }
 
+    /// Sincronización externa: toma el reloj/transporte de un dispositivo MIDI en vez del propio.
+    /// El tempo se estima por la media móvil del intervalo entre ticks (24 por negra); no es un
+    /// PLL de verdad (sin corrección de fase, solo de frecuencia), así que ante jitter real del
+    /// emisor el tempo detectado puede temblar algo más que en FL. Decisión deliberada: mucho
+    /// menos código que un PLL completo y de sobra para la mayoría de cajas de ritmos/secuenciadores.
+    fn external_midi_sync_events(&mut self, sync_needed: &mut bool) {
+        let Some(source) = self.live_midi.external_sync_device.clone() else {
+            self.external_sync_status = "Inactivo".into();
+            self.external_sync_last_tick = None;
+            self.external_sync_interval_ema = None;
+            return;
+        };
+        let events: Vec<_> = self.midi.clock.try_iter().collect();
+        let delay = std::time::Duration::from_secs_f32(self.live_midi.external_sync_offset_ms.max(0.0) / 1000.0);
+        for (arrived, event) in events {
+            match event {
+                input::ClockEvent::Start => {
+                    self.external_sync_pending.push((arrived + delay, ExternalSyncAction::Start));
+                    self.external_sync_last_tick = None;
+                    self.external_sync_interval_ema = None;
+                }
+                input::ClockEvent::Continue => {
+                    self.external_sync_pending.push((arrived + delay, ExternalSyncAction::Continue));
+                }
+                input::ClockEvent::Stop => {
+                    // Con el mismo retraso que Start/Continue, para no reaccionar antes al Stop
+                    // que a ellos. `Pause`, no `Stop`: un Stop MIDI puede ir seguido de un
+                    // Continue que retome donde se quedó; `AudioCommand::Stop` pone el cabezal a
+                    // 0, lo que rompería ese reanudar.
+                    self.external_sync_pending.push((arrived + delay, ExternalSyncAction::Stop));
+                }
+                input::ClockEvent::Tick => {
+                    let now = arrived;
+                    if let Some(last) = self.external_sync_last_tick {
+                        let dt = now.duration_since(last).as_secs_f32();
+                        if dt > 1e-4 && dt < 2.0 {
+                            let smoothed = self.external_sync_interval_ema.map_or(dt, |prev| prev * 0.9 + dt * 0.1);
+                            self.external_sync_interval_ema = Some(smoothed);
+                            let bpm = (60.0 / (smoothed * 24.0)).clamp(20.0, 400.0);
+                            if (self.project.bpm - bpm).abs() > 0.3 {
+                                self.project.bpm = bpm;
+                                *sync_needed = true;
+                            }
+                        }
+                    }
+                    self.external_sync_last_tick = Some(now);
+                }
+            }
+        }
+        let now = std::time::Instant::now();
+        let (ready, pending): (Vec<_>, Vec<_>) = self.external_sync_pending.drain(..).partition(|(at, _)| *at <= now);
+        self.external_sync_pending = pending;
+        for (_, action) in ready {
+            match action {
+                ExternalSyncAction::Start => {
+                    self.audio.send(AudioCommand::SeekStep(0.0));
+                    self.audio.send(AudioCommand::Play);
+                }
+                ExternalSyncAction::Continue => self.audio.send(AudioCommand::Play),
+                ExternalSyncAction::Stop => self.audio.send(AudioCommand::Pause),
+            }
+        }
+        self.external_sync_status = match self.external_sync_interval_ema {
+            Some(interval) if self.external_sync_last_tick.is_some_and(|t| t.elapsed().as_secs_f32() < 2.0) => {
+                format!("Sincronizado a {} desde {}", format_args!("{:.0} BPM", 60.0 / (interval * 24.0)), source)
+            }
+            _ => "Inactivo".into(),
+        };
+    }
+
+    fn bind_midi_learn_target(&mut self, target: model::AutoTarget, channel: u8, source: midi_control::MidiSource) {
+        let what = match source {
+            midi_control::MidiSource::Cc(controller) => {
+                self.project.bind_midi(channel, controller, target.clone());
+                format!("CC {controller}")
+            }
+            midi_control::MidiSource::Nrpn(number) => {
+                self.project.bind_nrpn(channel, number, target.clone());
+                format!("NRPN {number}")
+            }
+        };
+        self.pickup_caught_up.retain(|(t, _)| t != &target);
+        self.hint = format!(
+            "Vinculado: {} → canal MIDI {}, {what}",
+            self.project.automation_label(&target),
+            channel + 1
+        );
+    }
+
     fn draw_midi_links(&mut self, ctx: &egui::Context, sync_needed: &mut bool) {
         if let Some(target) = self.midi_learn.clone() {
             let mut cancel = false;
+            let mut confirmed = false;
             egui::Window::new("Aprender controlador MIDI")
                 .resizable(false)
                 .fl_bar(ctx, "fl_win_midi_learn")
@@ -473,12 +657,31 @@ impl FlRustStudioApp {
                     if wb.close { cancel = true; }
                     if wb.minimized { return; }
                     ui.label(self.project.automation_label(&target));
-                    ui.label("Mueve el control físico que quieres vincular.");
+                    if let Some((channel, source, _)) = self.midi_learn_candidate {
+                        let what = match source {
+                            midi_control::MidiSource::Cc(controller) => format!("CC {controller}"),
+                            midi_control::MidiSource::Nrpn(number) => format!("NRPN {number}"),
+                        };
+                        ui.label(format!("Detectado: canal MIDI {}, {what}", channel + 1));
+                        if ui.button("Vincular").clicked() {
+                            confirmed = true;
+                        }
+                    } else {
+                        ui.label("Mueve el control físico que quieres vincular.");
+                    }
                     if ui.button("Cancelar").clicked() {
                         cancel = true;
                     }
                 });
+            if confirmed {
+                if let Some((channel, source, _)) = self.midi_learn_candidate.take() {
+                    self.midi_learn = None;
+                    self.bind_midi_learn_target(target, channel, source);
+                    *sync_needed = true;
+                }
+            }
             if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.midi_learn_candidate = None;
                 self.midi_learn = None;
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -551,7 +754,48 @@ impl FlRustStudioApp {
             .map(|p| p.length_steps as f32)
             .unwrap_or(16.0);
         for n in notes {
-            if n.velocity > 0.0 {
+            // Las notas de control (salto de marcador, silenciado de generador) no son música: no
+            // se graban en el Piano Roll. El salto de marcador en sí ya lo hace el motor de audio
+            // (ver `AudioCore::jump_to_marker`); el silenciado hay que reflejarlo aquí también
+            // porque esta es la única copia de `project.channels` que ve la interfaz (la del motor
+            // de audio es independiente y solo vuelve a esta con el siguiente `SyncProject`).
+            if self.live_midi.marker_jump_channel != 0 && n.channel + 1 == self.live_midi.marker_jump_channel {
+                continue;
+            }
+            if self.live_midi.generator_mute_channel != 0 && n.channel + 1 == self.live_midi.generator_mute_channel {
+                if n.velocity > 0.0 || self.live_midi.toggle_on_release {
+                    if let Some(ch) = self
+                        .project
+                        .channels
+                        .get_mut(usize::try_from(n.note - 60).unwrap_or(usize::MAX))
+                    {
+                        ch.muted = !ch.muted;
+                        *sync_needed = true;
+                    }
+                }
+                continue;
+            }
+            let velocity = self.live_midi.velocity_curve.apply(n.velocity);
+            if velocity > 0.0 {
+                // "Omni Preview": esta nota dispara el canal del Rack de su índice, no el
+                // seleccionado, y siempre suena en Do4/60 (la tecla solo elige el canal, no el tono
+                // dentro de él; ver `AudioCore::preview_note_on`). Sin canal en ese índice, no hay
+                // nada que grabar: se resuelve ANTES de tocar `held_bend`/`held_midi`, para no
+                // dejar una entrada huérfana que nunca se limpiaría al soltar la tecla.
+                let omni = self.live_midi.omni_preview_channel != 0
+                    && n.channel + 1 == self.live_midi.omni_preview_channel;
+                let (channel_id, sounding_note) = if omni {
+                    let Some(id) = usize::try_from(n.note - 60)
+                        .ok()
+                        .and_then(|i| self.project.channels.get(i))
+                        .map(|c| c.id.clone())
+                    else {
+                        continue;
+                    };
+                    (id, 60)
+                } else {
+                    (self.project.selected_channel_id.clone(), n.note)
+                };
                 self.held_bend.insert(n.note, (now, Default::default()));
                 let len = self
                     .project
@@ -562,21 +806,25 @@ impl FlRustStudioApp {
                     n.note,
                     (
                         ui::toolbar::quantized_start(now, snap, len),
-                        n.velocity,
-                        self.project.selected_channel_id.clone(),
+                        velocity,
+                        channel_id,
+                        sounding_note,
                     ),
                 );
-            } else if let Some((start, velocity, channel)) = self.held_midi.remove(&n.note) {
+            } else if let Some((start, velocity, channel, sounding_note)) = self.held_midi.remove(&n.note) {
                 let (origin, mut points) = self.held_bend.remove(&n.note).unwrap_or((now, Default::default()));
-                for b in bends.iter().filter(|b| b.0 == n.note) {
+                // El motor de audio etiqueta `pending_expression` con el tono que suena de verdad
+                // (ver `AudioCore::preview_note_on`), no con la tecla física: en "Omni Preview"
+                // son distintos.
+                for b in bends.iter().filter(|b| b.0 == sounding_note) {
                     points[(b.1 as usize).min(2)].push((b.3, b.2));
                 }
-                bends.retain(|b| b.0 != n.note);
+                bends.retain(|b| b.0 != sounding_note);
                 if self.recording && playing {
                     if let Some(id) = ui::toolbar::record_note(
                         &mut self.project,
                         &channel,
-                        n.note,
+                        sounding_note,
                         start,
                         now,
                         snap,
@@ -1304,6 +1552,11 @@ use egui::{Key, Modifiers};
             if let Ok(result) = job.try_recv() {
                 self.hint = result.unwrap_or_else(|e| format!("Error al exportar: {e}"));
                 self.export_job = None;
+                if self.live_midi.send_all_notes_off {
+                    if let Some(sync) = &self.master_sync {
+                        sync.send_all_notes_off();
+                    }
+                }
             }
         }
         let Some(mut options) = self.export_dialog else {
@@ -1428,11 +1681,51 @@ use egui::{Key, Modifiers};
         self.monitor_failed = false;
         self.audio.stop();
         self.audio = AudioEngineHandle::start(self.project.clone());
-        self.monitor_all = audio_settings::Settings::load().monitor_input;
+        let settings = audio_settings::Settings::load();
+        self.monitor_all = settings.monitor_input;
+        self.auto_close_enabled = settings.auto_close;
+        self.audio_released_for_focus = false;
         self.monitor_all_sent = None;
-        self.midi.rescan(self.audio.tx.clone());
+        self.apply_live_midi_settings(settings.midi);
         self.sync_audio();
         self.hint = format!("Audio reiniciado: {}", self.audio.telemetry.audio_device_name.lock());
+    }
+
+    /// «Cierre automático»: suelta el dispositivo cuando la ventana pierde el foco (nunca mientras
+    /// se reproduce o se graba) y lo reabre al recuperarlo. En egui/eframe esto llega como un
+    /// `Event::WindowFocused` en vez de un campo que se pueda leer en cualquier momento.
+    fn handle_auto_close(&mut self, ctx: &egui::Context) {
+        if !self.auto_close_enabled {
+            return;
+        }
+        // El último evento del fotograma, no el primero: si hubo varios cambios de foco seguidos
+        // (p. ej. un diálogo de archivo nativo, que bloquea el hilo y entrega de golpe todo lo
+        // acumulado al volver), lo que importa es dónde quedó el foco al final, no a medias.
+        let focus_change = ctx.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::WindowFocused(focused) => Some(*focused),
+                _ => None,
+            })
+        });
+        match focus_change {
+            Some(false) => {
+                let playing = self.audio.telemetry.is_playing.load(std::sync::atomic::Ordering::Relaxed);
+                // Abrir el editor de un plugin es otra ventana del propio Rustbeat: la principal
+                // pierde el foco del sistema operativo igual que si se hubiera ido a otro programa,
+                // pero no hay que soltar el audio por eso.
+                if !playing && self.recorder.is_none() && !self.audio_released_for_focus && !self.plugins.has_open_window() {
+                    self.audio.stop();
+                    self.audio_released_for_focus = true;
+                    self.hint = "Audio soltado: la ventana perdió el foco (cierre automático)".into();
+                }
+            }
+            Some(true) => {
+                if self.audio_released_for_focus {
+                    self.restart_audio();
+                }
+            }
+            None => {}
+        }
     }
 
     fn sync_audio(&mut self) {
@@ -1478,6 +1771,16 @@ impl eframe::App for FlRustStudioApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Una sola vez: `apply_fl_theme` recarga una fuente de disco (`add_symbol_font`) y
+        // reconstruye el estilo entero; hacerlo cada frame sería caro para nada, el estilo ya
+        // se queda puesto una vez aplicado.
+        if !self.theme_applied {
+            apply_fl_theme(ctx);
+            self.theme_applied = true;
+        }
+        #[cfg(debug_assertions)]
+        debug_screenshot_step(ctx, self);
+        self.handle_auto_close(ctx);
         if let Some(dialog) = &mut self.audio_settings {
             let dropped_samples = self
                 .recorder
@@ -1541,17 +1844,39 @@ impl eframe::App for FlRustStudioApp {
                     .telemetry
                     .compensation_limited
                     .load(std::sync::atomic::Ordering::Relaxed),
+                priority_status: self
+                    .audio
+                    .telemetry
+                    .priority_status
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                safe_overload_active: self
+                    .audio
+                    .telemetry
+                    .safe_overload_active
+                    .load(std::sync::atomic::Ordering::Relaxed),
             };
-            if !dialog.show(ctx, &self.audio.telemetry.audio_device_name.lock(), live) {
+            if !dialog.show(
+                ctx,
+                &self.audio.telemetry.audio_device_name.lock(),
+                live,
+                &self.midi.ports,
+                &self.midi.failed_ports,
+                &self.midi.disabled_ports,
+                &self.external_sync_status,
+            ) {
                 self.audio_settings = None;
             }
         }
         if self.audio_settings.as_mut().is_some_and(|d| d.take_saved()) {
             self.restart_audio();
         }
-        if !self.theme_applied {
-            apply_fl_theme(ctx);
-            self.theme_applied = true;
+        if self
+            .audio_settings
+            .as_mut()
+            .is_some_and(|d| d.take_midi_changed())
+        {
+            let settings = audio_settings::Settings::load().midi;
+            self.apply_live_midi_settings(settings);
         }
 
         let is_playing = self
@@ -1562,7 +1887,8 @@ impl eframe::App for FlRustStudioApp {
         let live_input = self.recorder.is_some()
             || self.monitor_input.is_some()
             || !self.held_midi.is_empty()
-            || !self.held_piano_keys.is_empty();
+            || !self.held_piano_keys.is_empty()
+            || self.live_midi.external_sync_device.is_some();
         let repaint_ms = if live_input {
             16
         } else if is_playing {
@@ -1579,6 +1905,7 @@ impl eframe::App for FlRustStudioApp {
 
         self.record_midi_notes(&mut sync_needed);
         self.midi_control_events(&mut sync_needed);
+        self.external_midi_sync_events(&mut sync_needed);
         // Si se detiene la reproducción mientras se graba, se cierra la toma
         let stopped = !self
             .audio
@@ -1701,7 +2028,12 @@ impl eframe::App for FlRustStudioApp {
             ToolbarAction::License => self.license_open = !self.license_open,
             ToolbarAction::MidiLinks => self.midi_links_open = true,
             ToolbarAction::RescanMidi => {
-                self.midi.rescan(self.audio.tx.clone());
+                let midi_settings = audio_settings::Settings::load().midi;
+                self.midi.rescan(
+                    self.audio.tx.clone(),
+                    &midi_settings.input_enabled,
+                    midi_settings.external_sync_device.as_deref(),
+                );
                 self.hint = format!("Entradas MIDI conectadas: {}", self.midi.ports.len());
             }
             ToolbarAction::ReloadPlugins => {
@@ -2102,6 +2434,7 @@ impl eframe::App for FlRustStudioApp {
 
         if let Some(target) = ui::theme::take_midi_request(ctx, "midi_learn_request") {
             self.midi_learn = Some(target);
+            self.midi_learn_candidate = None;
         }
         if let Some(target) = ui::theme::take_midi_request(ctx, "midi_unlink_request") {
             self.project.unbind_midi(&target);
@@ -2214,6 +2547,49 @@ fn supervise() {
             Err(_) => return,
         }
     }
+}
+
+/// Herramienta de desarrollo, no de producto: con `RUSTBEAT_SCREENSHOT=/ruta.png` abre Ajustes de
+/// audio, deja que se dibuje unos cuantos frames y guarda una captura real de la ventana antes de
+/// salir. Sirve para comparar el diálogo contra una referencia sin depender de un pantallazo del
+/// sistema (que en esta máquina, bajo Wayland, no siempre está disponible).
+#[cfg(debug_assertions)]
+fn debug_screenshot_step(ctx: &egui::Context, app: &mut FlRustStudioApp) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FRAME: AtomicU32 = AtomicU32::new(0);
+    let Ok(path) = std::env::var("RUSTBEAT_SCREENSHOT") else {
+        return;
+    };
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+    if frame == 2 && app.audio_settings.is_none() {
+        let mut dialog = audio_settings::Dialog::new();
+        if std::env::var("RUSTBEAT_SCREENSHOT_TAB").as_deref() == Ok("midi") {
+            dialog.active_tab = 1;
+        }
+        app.audio_settings = Some(dialog);
+    }
+    let shot_frame = std::env::var("RUSTBEAT_SCREENSHOT_FRAME")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    if frame == shot_frame {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+    }
+    ctx.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Screenshot { image, .. } = event {
+                let mut buf = image::RgbaImage::new(image.width() as u32, image.height() as u32);
+                for (pixel, color) in buf.pixels_mut().zip(image.pixels.iter()) {
+                    *pixel = image::Rgba(color.to_srgba_unmultiplied());
+                }
+                if let Err(e) = buf.save(&path) {
+                    eprintln!("No se pudo guardar la captura de depuración: {e}");
+                }
+                std::process::exit(0);
+            }
+        }
+    });
+    ctx.request_repaint();
 }
 
 fn main() -> eframe::Result<()> {

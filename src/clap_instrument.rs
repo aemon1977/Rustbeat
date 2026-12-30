@@ -171,6 +171,16 @@ impl Instrument {
         self.held.len()
     }
 
+    /// Reinicia envolventes, LFOs, filtros y voces del plugin («Reiniciar plugins en transporte»).
+    /// Suelta las notas con un note-off real además de pedir el reset: así, si el plugin no corta
+    /// la voz de golpe al recibir el reset (no todos lo implementan), no se queda sonando para
+    /// siempre, porque el note-off sí llega en el siguiente bloque.
+    pub fn reset(&mut self) {
+        self.release_all();
+        self.audio.reset();
+        self.output = [[0.0; MAX_BLOCK]; 2];
+    }
+
     /// Genera `frames` (≤ 64) muestras estéreo
     pub fn render(&mut self, plugin: &PluginRef, frames: usize) -> &[[f32; MAX_BLOCK]; 2] {
         let frames = frames.min(MAX_BLOCK);
