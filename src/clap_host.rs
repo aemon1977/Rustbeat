@@ -594,6 +594,12 @@ impl Processor {
         }
     }
 
+    /// `true` si corre en un proceso aparte: solo esos son seguros de llamar desde un hilo que no
+    /// sea el de audio (los CLAP/VST3 en este mismo proceso no dan esa garantía).
+    pub fn is_remote(&self) -> bool {
+        matches!(self.engine, Backend::Remote(_))
+    }
+
     pub fn latency_samples(&self) -> usize {
         if self.failed {
             return BLOCK;
