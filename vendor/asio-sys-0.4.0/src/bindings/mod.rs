@@ -571,6 +571,14 @@ impl Driver {
         Ok(rate)
     }
 
+    /// Open the driver's own settings window, if it has one (PARCHE RUSTBEAT: botón "Mostrar
+    /// panel ASIO" en Ajustes de audio). ASE_NotPresent (sin panel) llega aquí como
+    /// `AsioError::NoDrivers`, la variante que usa este `asio_result!` para ese código.
+    pub fn control_panel(&self) -> Result<(), AsioError> {
+        let _guard = self.inner.lock_state();
+        unsafe { asio_result!(ai::show_control_panel()) }
+    }
+
     /// Can the driver accept the given sample rate.
     pub fn can_sample_rate(&self, sample_rate: f64) -> Result<bool, AsioError> {
         let _guard = self.inner.lock_state();

@@ -1490,6 +1490,12 @@ impl eframe::App for FlRustStudioApp {
                 .as_ref()
                 .map(|t| t.recorder.sample_rate)
                 .or_else(|| self.monitor_input.as_ref().map(|r| r.sample_rate));
+            let input_xruns = self
+                .recorder
+                .as_ref()
+                .map(|t| t.recorder.xruns_now())
+                .or_else(|| self.monitor_input.as_ref().map(|r| r.xruns_now()))
+                .unwrap_or(0);
             let live = audio_settings::LiveTelemetry {
                 output_buffer_frames: self
                     .audio
@@ -1513,6 +1519,28 @@ impl eframe::App for FlRustStudioApp {
                     .monitor_lost_frames
                     .load(std::sync::atomic::Ordering::Relaxed),
                 dropped_samples,
+                output_sample_rate: self.audio.sample_rate as u32,
+                output_xruns: self
+                    .audio
+                    .telemetry
+                    .xruns
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                input_xruns,
+                output_stream_errors: self
+                    .audio
+                    .telemetry
+                    .stream_errors
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                compensation_frames: self
+                    .audio
+                    .telemetry
+                    .compensation_frames
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                compensation_limited: self
+                    .audio
+                    .telemetry
+                    .compensation_limited
+                    .load(std::sync::atomic::Ordering::Relaxed),
             };
             if !dialog.show(ctx, &self.audio.telemetry.audio_device_name.lock(), live) {
                 self.audio_settings = None;

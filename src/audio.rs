@@ -2063,7 +2063,8 @@ impl AudioEngineHandle {
                         cfg.buffer_size = cpal::BufferSize::Fixed(frames);
                     }
                     let telemetry = Arc::new(AudioTelemetry::new(format!(
-                        "{dev_name} ({sr:.0} Hz, {})",
+                        "{dev_name} ({sr:.0} Hz, {format:?}, {} canales, {})",
+                        cfg.channels,
                         host.id().name()
                     )));
                     let stream_res = match format {

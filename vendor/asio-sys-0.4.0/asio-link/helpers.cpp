@@ -27,3 +27,7 @@ extern "C" long get_driver_names(char **names, long maxDrivers) {
 	AsioDrivers ad;
 	return ad.getDriverNames(names, maxDrivers);
 }
+
+extern "C" ASIOError show_control_panel() {
+	return ASIOControlPanel();
+}

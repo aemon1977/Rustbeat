@@ -283,6 +283,15 @@ pub struct LiveTelemetry {
     pub input_sample_rate: Option<u32>,
     pub monitor_lost_frames: u32,
     pub dropped_samples: u64,
+    pub output_sample_rate: u32,
+    /// Xruns reales que reporta el driver, no la cola interna del monitor (eso es `monitor_lost_frames`)
+    pub output_xruns: u32,
+    pub input_xruns: u32,
+    pub output_stream_errors: u32,
+    /// Retardo total de salida+plugins (en frames de salida) que se compensa al grabar
+    pub compensation_frames: u32,
+    /// Si `compensation_frames` se recortó porque superaba el máximo compensable
+    pub compensation_limited: bool,
 }
 
 impl Dialog {
@@ -536,25 +545,37 @@ impl Dialog {
                         None => {}
                     }
                 });
+                let out_ms = |frames: u32| frames as f32 * 1000.0 / live.output_sample_rate.max(1) as f32;
                 ui.label(format!(
-                    "En directo ahora: búfer de salida {} muestras.",
-                    live.output_buffer_frames
+                    "Latencia de salida: {} muestras ({:.1} ms). Salida + plugins: {} muestras ({:.1} ms){}.",
+                    live.output_buffer_frames,
+                    out_ms(live.output_buffer_frames),
+                    live.compensation_frames,
+                    out_ms(live.compensation_frames),
+                    if live.compensation_limited { ", recortada al máximo compensable" } else { "" },
                 ));
                 match live.input_sample_rate {
                     Some(rate) if rate > 0 => {
                         let queue_ms = live.monitor_queue_frames as f32 * 1000.0 / rate as f32;
                         ui.label(format!(
-                            "Búfer de entrada {} muestras, cola del monitor {} muestras ({queue_ms:.1} ms), recortados o perdidos en la cola {} (incluye los recortes normales de reajuste), muestras descartadas {}.",
+                            "Latencia de entrada: {} muestras ({:.1} ms), cola del monitor {} muestras ({queue_ms:.1} ms).",
                             live.input_buffer_frames,
+                            live.input_buffer_frames as f32 * 1000.0 / rate as f32,
                             live.monitor_queue_frames,
-                            live.monitor_lost_frames,
-                            live.dropped_samples,
                         ));
                     }
                     _ => {
                         ui.label("Sin entrada activa (activa «Escuchar» o graba para ver el búfer real y la cola del monitor).");
                     }
                 }
+                ui.label(format!(
+                    "Xruns reales del driver — salida: {}, entrada: {}. Otros errores de la salida: {}. Perdidos/recortados en la cola del monitor: {} (incluye los recortes normales de reajuste). Muestras descartadas por desbordamiento: {}.",
+                    live.output_xruns,
+                    live.input_xruns,
+                    live.output_stream_errors,
+                    live.monitor_lost_frames,
+                    live.dropped_samples,
+                ));
                 ui.horizontal(|ui| {
                     if ui.button("Carpeta de grabaciones…").clicked() {
                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
