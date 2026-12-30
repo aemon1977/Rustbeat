@@ -158,6 +158,9 @@ pub struct Recorder {
     peaks: std::sync::Arc<parking_lot::Mutex<Vec<f32>>>,
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Desbordamientos/cortes que reporta el propio driver (distinto de `dropped`, que es la cola
+    /// interna de Rustbeat llenándose): esto es un xrun real del dispositivo de entrada.
+    xruns: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub sample_rate: u32,
     pub channels: usize,
     pub device_name: String,
@@ -170,6 +173,11 @@ impl Recorder {
     /// Muestras descartadas por desbordamiento hasta ahora, mientras la toma sigue en curso
     pub fn dropped_now(&self) -> u64 {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Xruns reales del driver de entrada hasta ahora (ver el campo `xruns`)
+    pub fn xruns_now(&self) -> u32 {
+        self.xruns.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -217,6 +225,7 @@ impl Recorder {
         }
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let xruns = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let first_capture = std::sync::Arc::new(parking_lot::Mutex::new(None));
         // Función en vez de cerrarla sobre `tx`/`free`: si el búfer pedido no arranca de
         // verdad (el chequeo de rangos admitidos no lo detectó antes), hace falta reintentar
@@ -227,51 +236,51 @@ impl Recorder {
          -> Result<cpal::Stream, String> {
             match format {
                 SampleFormat::F32 => input_stream::<f32>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::F64 => input_stream::<f64>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::I8 => input_stream::<i8>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::I16 => input_stream::<i16>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::I24 => input_stream::<cpal::I24>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::I32 => input_stream::<i32>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::I64 => input_stream::<i64>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::U8 => input_stream::<u8>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::U16 => input_stream::<u16>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::U24 => input_stream::<cpal::U24>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::U32 => input_stream::<u32>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 SampleFormat::U64 => input_stream::<u64>(
-                    &device, config, tx, free, dropped.clone(), total.clone(), monitor.clone(),
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
                     capture, first_capture.clone(),
                 ),
                 other => Err(format!("Formato de entrada no compatible: {other}")),
@@ -328,6 +337,7 @@ impl Recorder {
             peaks,
             dropped,
             total,
+            xruns,
             sample_rate,
             channels,
             device_name,
@@ -456,6 +466,7 @@ fn input_stream<T>(
     free: Receiver<Vec<f32>>,
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    xruns: std::sync::Arc<std::sync::atomic::AtomicU32>,
     monitor: Option<crate::monitor::MonitorSend>,
     capture: bool,
     first_capture: std::sync::Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
@@ -523,7 +534,12 @@ where
                 }
                 total.store(cursor as u64, std::sync::atomic::Ordering::Relaxed);
             },
-            |error| eprintln!("Error en la entrada de audio: {error}"),
+            move |error| {
+                eprintln!("Error en la entrada de audio: {error}");
+                if error.kind() == cpal::ErrorKind::Xrun {
+                    xruns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
             None,
         )
         .map_err(|e| e.to_string())
