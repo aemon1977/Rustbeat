@@ -1626,7 +1626,7 @@ impl AudioCore {
         let is_remote = |i: &crate::instrument::HostedInstrument| {
             matches!(i, crate::instrument::HostedInstrument::Remote(_))
         };
-        if self.multithread_generators && pending.len() > 1 {
+        if self.multithread_generators {
             if let Some(pool) = &self.generator_pool {
                 // Envoltorio para poder compartir el puntero entre hilos: `*mut T` no es `Sync`
                 // por defecto, pero aquí es seguro porque cada índice 0..n se entrega a un único

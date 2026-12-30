@@ -3263,6 +3263,53 @@ fn multithread_generators_matches_serial_rendering() {
     unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
 }
 
+/// Con un único instrumento aislado, el reparto en el pool (`len <= 1` se ejecuta ahí mismo, sin
+/// tocar los hilos) no debe dejarlo en silencio: regresión de una condición `pending.len() > 1`
+/// que se saltaba tanto la parte paralela como la serie para este caso.
+#[cfg(unix)]
+#[test]
+fn multithread_generators_does_not_silence_a_single_isolated_plugin() {
+    own_process!(&["Nekobi.clap"]);
+    // SAFETY: el test se ejecuta solo en su propio proceso (own_process!) y nadie más lee esto a la vez
+    unsafe { std::env::set_var("RUSTBEAT_ISOLATE", "1") };
+    let info = crate::clap_host::scan()
+        .into_iter()
+        .find(|p| p.instrument && p.name == "Nekobi")
+        .expect("falta Nekobi");
+    let plugin = crate::clap_host::new_instrument(&info, 44100.0).unwrap();
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    p.loop_mode = LoopMode::Pattern;
+    let id = p.add_channel_clap(plugin);
+    route_channels_to_inserts(&mut p);
+    p.active_pattern_mut().unwrap().length_steps = 32;
+    p.active_pattern_mut().unwrap().channels.get_mut(&id).unwrap().notes = vec![NoteEvent {
+        id: 1,
+        pitch: 48,
+        start_step: 0.0,
+        duration_steps: 16.0,
+        velocity: 0.9,
+        pan: 0.0,
+        slide: false,
+    }];
+
+    let mut rack = crate::clap_host::Rack::default();
+    let mut core = AudioCore::new(44100.0, p.clone());
+    let (list, errors) = rack.missing_instruments(&p.channels, 44100.0);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (channel, instrument) in list {
+        core.handle_command(AudioCommand::AddInstrument(channel, Box::new(instrument)));
+    }
+    core.multithread_generators = true;
+    core.generator_pool = Some(crate::parallel::WorkerPool::new(3, || {}));
+    core.handle_command(AudioCommand::Play);
+    let out = render(&mut core, 44100 * 2);
+    drop(core);
+    drop(rack);
+    assert!(energy(&out) > 0.003, "con un solo plugin aislado no debe sonar en silencio");
+    unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
+}
+
 /// Un efecto VST3 en proceso aparte suena igual que dentro; ventana y estado pasan por el hijo.
 #[test]
 fn isolated_vst3_effect_matches_in_process_and_survives_kill() {
