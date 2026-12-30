@@ -29,6 +29,7 @@ mod license;
 mod instrument;
 mod midi_control;
 mod midi_sync;
+mod parallel;
 mod model;
 mod monitor;
 mod native_params;
@@ -2552,14 +2553,17 @@ fn supervise() {
 /// Herramienta de desarrollo, no de producto: con `RUSTBEAT_SCREENSHOT=/ruta.png` abre Ajustes de
 /// audio, deja que se dibuje unos cuantos frames y guarda una captura real de la ventana antes de
 /// salir. Sirve para comparar el diálogo contra una referencia sin depender de un pantallazo del
-/// sistema (que en esta máquina, bajo Wayland, no siempre está disponible).
+/// sistema (que en esta máquina, bajo Wayland, no siempre está disponible). `RUSTBEAT_OPEN_SETTINGS=1`
+/// por su cuenta (sin `RUSTBEAT_SCREENSHOT`) solo abre el diálogo y deja el proceso corriendo, para
+/// probarlo a mano (p. ej. con `xdotool`) en vez de solo capturarlo y salir.
 #[cfg(debug_assertions)]
 fn debug_screenshot_step(ctx: &egui::Context, app: &mut FlRustStudioApp) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static FRAME: AtomicU32 = AtomicU32::new(0);
-    let Ok(path) = std::env::var("RUSTBEAT_SCREENSHOT") else {
+    let path = std::env::var("RUSTBEAT_SCREENSHOT").ok();
+    if path.is_none() && std::env::var_os("RUSTBEAT_OPEN_SETTINGS").is_none() {
         return;
-    };
+    }
     let frame = FRAME.fetch_add(1, Ordering::Relaxed);
     if frame == 2 && app.audio_settings.is_none() {
         let mut dialog = audio_settings::Dialog::new();
@@ -2568,6 +2572,9 @@ fn debug_screenshot_step(ctx: &egui::Context, app: &mut FlRustStudioApp) {
         }
         app.audio_settings = Some(dialog);
     }
+    let Some(path) = path else {
+        return;
+    };
     let shot_frame = std::env::var("RUSTBEAT_SCREENSHOT_FRAME")
         .ok()
         .and_then(|v| v.parse().ok())
