@@ -3201,6 +3201,68 @@ fn isolated_clap_instrument_matches_in_process_and_survives_kill() {
     assert!(control.is_dead() || remote.render(&plugin, 64).iter().flatten().all(|v| *v == 0.0));
 }
 
+/// Con dos instrumentos CLAP aislados a la vez (`RUSTBEAT_ISOLATE=1`), pedirles el bloque en
+/// paralelo (`multithread_generators` + `generator_pool`) debe sonar igual que pedírselo uno
+/// detrás de otro: solo cambia quién hace la llamada al proceso aparte, no el resultado.
+#[cfg(unix)]
+#[test]
+fn multithread_generators_matches_serial_rendering() {
+    own_process!(&["Nekobi.clap", "Kars.clap"]);
+    // SAFETY: el test se ejecuta solo en su propio proceso (own_process!) y nadie más lee esto a la vez
+    unsafe { std::env::set_var("RUSTBEAT_ISOLATE", "1") };
+    let found = crate::clap_host::scan();
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    p.loop_mode = LoopMode::Pattern;
+    let mut ids = Vec::new();
+    for wanted in ["Nekobi", "Kars"] {
+        let info = found
+            .iter()
+            .find(|p| p.instrument && p.name == wanted)
+            .unwrap_or_else(|| panic!("falta {wanted}"));
+        let plugin = crate::clap_host::new_instrument(info, 44100.0).unwrap();
+        ids.push(p.add_channel_clap(plugin));
+    }
+    route_channels_to_inserts(&mut p);
+    p.active_pattern_mut().unwrap().length_steps = 32;
+    for (i, id) in ids.iter().enumerate() {
+        p.active_pattern_mut().unwrap().channels.get_mut(id).unwrap().notes = vec![NoteEvent {
+            id: 1,
+            pitch: 48 + i as i32 * 5,
+            start_step: 0.0,
+            duration_steps: 16.0,
+            velocity: 0.9,
+            pan: 0.0,
+            slide: false,
+        }];
+    }
+
+    let run = |pool: bool| {
+        let mut rack = crate::clap_host::Rack::default();
+        let mut core = AudioCore::new(44100.0, p.clone());
+        let (list, errors) = rack.missing_instruments(&p.channels, 44100.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        for (channel, instrument) in list {
+            core.handle_command(AudioCommand::AddInstrument(channel, Box::new(instrument)));
+        }
+        core.multithread_generators = pool;
+        if pool {
+            core.generator_pool = Some(crate::parallel::WorkerPool::new(3, || {}));
+        }
+        core.handle_command(AudioCommand::Play);
+        let out = render(&mut core, 44100 * 2);
+        drop(core);
+        drop(rack);
+        out
+    };
+    let serial = run(false);
+    let parallel = run(true);
+    assert!(energy(&serial) > 0.003, "deben sonar los dos instrumentos");
+    let worst = serial.iter().zip(&parallel).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-5, "diferencia entre serie y paralelo: {worst}");
+    unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
+}
+
 /// Un efecto VST3 en proceso aparte suena igual que dentro; ventana y estado pasan por el hijo.
 #[test]
 fn isolated_vst3_effect_matches_in_process_and_survives_kill() {

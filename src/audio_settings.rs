@@ -68,6 +68,13 @@ pub struct Settings {
     /// Activado por defecto: así se ha comportado siempre Rustbeat, esto solo lo hace apagable.
     #[serde(default = "default_true")]
     pub smart_disable: bool,
+    /// Pide el bloque a los plugins aislados (CLAP/VST3 en proceso aparte) en paralelo en vez de
+    /// uno detrás de otro, esperando la respuesta de cada uno antes de pedir el siguiente. Solo
+    /// afecta a esos (los generadores en el mismo proceso siguen en el hilo de audio: no hay
+    /// garantía de que admitan que se les llame desde otro hilo). Apagado por defecto: sin
+    /// probarlo en hardware real variado, mejor no activarlo solo.
+    #[serde(default)]
+    pub multithread_generators: bool,
     /// Pista del Mezclador por la que sale la preescucha (0 = Maestro, de siempre).
     #[serde(default)]
     pub preview_track: usize,
@@ -1075,10 +1082,11 @@ impl Dialog {
                 ui.add_space(8.0);
                 theme::fl_section_card(ui, "CPU", |ui| {
                 ui.columns(2, |cols| {
-                    disabled_radio(&mut cols[0], false, "Procesado multihilo de generadores", "No implementado: los generadores (instrumentos) propios de Rustbeat siempre procesan en el único hilo de audio en tiempo real. Los que están en modo aislado (CLAP/VST3 en su propio proceso) ya corren fuera de ese hilo, pero Rustbeat espera la respuesta de cada uno antes de pedirle el bloque al siguiente, así que tampoco se solapan entre sí.", theme::FL_GREEN);
+                    theme::fl_radio_row(&mut cols[0], &mut self.settings.multithread_generators, "Procesado multihilo de generadores", theme::FL_GREEN)
+                        .on_hover_text("Pide el bloque a los plugins aislados (CLAP/VST3 en proceso aparte) en paralelo en vez de uno detrás de otro. Los generadores propios de Rustbeat y los plugins en el mismo proceso siguen en el único hilo de audio: no hay garantía de que admitan que se les llame desde otro hilo. Se aplica al guardar.");
                     theme::fl_label_radio_row(&mut cols[1], "Desactivado inteligente", &mut self.settings.smart_disable, theme::FL_GREEN)
                         .on_hover_text("Tras unos segundos sin ningún sonido, deja de procesar el motor entero hasta que vuelva a haber actividad. Desactívalo si algún plugin necesita que se le siga llamando aunque esté en silencio. No es exactamente el «Smart disable» de FL (ese apaga generadores sueltos; esto apaga todo el motor a la vez), pero persigue lo mismo. Se aplica al guardar.");
-                    disabled_radio(&mut cols[0], false, "Procesado multihilo del mezclador", "No implementado: los efectos propios de Rustbeat siempre procesan en el único hilo de audio en tiempo real; los aislados (CLAP/VST3 en su propio proceso) tampoco se solapan entre sí todavía, por la misma razón que los generadores.", theme::FL_GREEN);
+                    disabled_radio(&mut cols[0], false, "Procesado multihilo del mezclador", "No implementado: el mezclador de Rustbeat procesa cada pista muestra a muestra, no por bloques, así que no hay nada que repartir entre hilos todavía (haría falta reescribir cómo procesa efectos y envíos antes de poder paralelizarlo).", theme::FL_GREEN);
                     disabled_radio(&mut cols[1], false, "Alinear duración de tick", "No implementado: en FL es un ajuste de depuración para plugins VST/AU con clics o errores de tiempo al renderizar, relacionado con el tick (la unidad de tiempo más pequeña del secuenciador, en PPQN). Sin un caso concreto que arreglar en Rustbeat, no hay un comportamiento claro que activar.", theme::FL_GREEN);
                 });
                 });

@@ -360,6 +360,14 @@ pub struct AudioCore {
     /// igualmente con la duración que le queda, en vez de perdérsela entera. Desactivado por
     /// defecto: así se ha comportado siempre Rustbeat, esto solo lo hace activable.
     pub play_truncated_notes_on_transport: bool,
+    /// Pide el bloque a los plugins aislados (CLAP/VST3 en proceso aparte) en paralelo con
+    /// `generator_pool` en vez de uno detrás de otro. Por defecto `false`: así se ha comportado
+    /// siempre Rustbeat, esto solo lo hace activable.
+    pub multithread_generators: bool,
+    /// `None` fuera del motor de audio real (p. ej. en tests que construyen `AudioCore` a mano):
+    /// sin él, `render_instruments` simplemente no reparte nada y procesa en serie. `pub(crate)`
+    /// para que los tests puedan activarlo sin pasar por `output_stream`.
+    pub(crate) generator_pool: Option<crate::parallel::WorkerPool>,
 }
 
 impl AudioCore {
@@ -436,6 +444,8 @@ impl AudioCore {
             metronome_track: 0,
             reset_plugins_on_transport: false,
             play_truncated_notes_on_transport: false,
+            multithread_generators: false,
+            generator_pool: None,
         };
         core.sync_mixer_fx();
         core.tempo_map = build_tempo_map(&core.project);
@@ -1567,41 +1577,115 @@ impl AudioCore {
             return;
         }
         let any_solo = self.project.channels.iter().any(|c| c.solo);
-        for channel in &self.project.channels {
-            let ChannelInstrument::Clap(plugin) = &channel.instrument else {
-                continue;
-            };
-            let Some(instrument) = self
-                .instruments
-                .get_mut(&channel.id)
-                .filter(|i| i.plugin_id() == plugin.id)
-            else {
-                continue;
-            };
-            let latency = instrument.latency_samples();
-            let mut audio = *instrument.render(plugin, frames);
+        let channels = &self.project.channels;
+
+        // Una pasada (barata, sin IPC) sobre `self.instruments.iter_mut()`: es la única forma de
+        // sacar varios `&mut HostedInstrument` disjuntos a la vez en Rust estable (repetir
+        // `get_mut` por canal, uno a uno, no compila si hay que conservarlos todos para repartirlos
+        // después). Emparejar con los metadatos del canal (pan, volumen...) se hace aquí también,
+        // en serie, para no tener que volver a buscarlos tras la parte paralela.
+        struct Pending<'a> {
+            id: &'a str,
+            instrument: &'a mut crate::instrument::HostedInstrument,
+            plugin: &'a crate::model::PluginRef,
+            mixer_track: usize,
+            muted: bool,
+            solo: bool,
+            pan: f32,
+            volume: f32,
+            output: [[f32; 64]; 2],
+        }
+        let mut pending: Vec<Pending> = self
+            .instruments
+            .iter_mut()
+            .filter_map(|(id, instrument)| {
+                let channel = channels.iter().find(|c| &c.id == id)?;
+                let ChannelInstrument::Clap(plugin) = &channel.instrument else {
+                    return None;
+                };
+                if instrument.plugin_id() != plugin.id {
+                    return None;
+                }
+                Some(Pending {
+                    id,
+                    instrument,
+                    plugin,
+                    mixer_track: channel.mixer_track.min(MAX_INSERT),
+                    muted: channel.muted,
+                    solo: channel.solo,
+                    pan: channel.pan,
+                    volume: channel.volume,
+                    output: [[0.0; 64]; 2],
+                })
+            })
+            .collect();
+
+        // Solo los aislados (en otro proceso, de verdad bloqueados esperando el socket) se reparten
+        // entre hilos: los que corren en este mismo proceso (Clap/Vst3 en proceso) siguen en el
+        // hilo de audio, porque nada garantiza que admitan que se les llame desde otro hilo.
+        let is_remote = |i: &crate::instrument::HostedInstrument| {
+            matches!(i, crate::instrument::HostedInstrument::Remote(_))
+        };
+        if self.multithread_generators && pending.len() > 1 {
+            if let Some(pool) = &self.generator_pool {
+                // Envoltorio para poder compartir el puntero entre hilos: `*mut T` no es `Sync`
+                // por defecto, pero aquí es seguro porque cada índice 0..n se entrega a un único
+                // hilo una sola vez (ver la nota de SAFETY de abajo).
+                struct SyncPtr<T>(*mut T);
+                unsafe impl<T> Sync for SyncPtr<T> {}
+                impl<T> SyncPtr<T> {
+                    // Un método en vez de leer el campo `.0` directamente: así la captura precisa
+                    // de la clausura (edición 2021) agarra todo `SyncPtr` (que sí es `Sync`) en
+                    // vez de desenvolverlo hasta el `*mut T` de dentro (que no lo es).
+                    unsafe fn get(&self, i: usize) -> *mut T {
+                        unsafe { self.0.add(i) }
+                    }
+                }
+                let base = SyncPtr(pending.as_mut_ptr());
+                let n = pending.len();
+                pool.for_each(n, |idx| {
+                    // SAFETY: el pool reparte cada índice de `0..n` a un único hilo, una sola vez,
+                    // y `for_each` no vuelve hasta que todos han terminado; `pending` no se toca
+                    // desde fuera hasta entonces, así que cada `&mut Pending` es exclusivo.
+                    let item = unsafe { &mut *base.get(idx) };
+                    if is_remote(item.instrument) {
+                        item.output = *item.instrument.render(item.plugin, frames);
+                    }
+                });
+            }
+        }
+        // Lo que no se tocó arriba (todo si el multihilo está apagado, o los no-aislados si está
+        // encendido) se renderiza aquí, en serie, como siempre.
+        for item in &mut pending {
+            if !self.multithread_generators || self.generator_pool.is_none() || !is_remote(item.instrument) {
+                item.output = *item.instrument.render(item.plugin, frames);
+            }
+        }
+
+        for item in pending {
+            let mut audio = item.output;
+            let latency = item.instrument.latency_samples();
             let delay = self
                 .instrument_delays
-                .entry(channel.id.clone())
+                .entry(item.id.to_string())
                 .or_default();
             delay.set_length(
-                self.compensation.source[channel.mixer_track.min(MAX_INSERT)]
-                    .saturating_sub(latency),
+                self.compensation.source[item.mixer_track].saturating_sub(latency),
             );
             for i in 0..frames {
                 let sample = delay.process([audio[0][i], audio[1][i]]);
                 audio[0][i] = sample[0];
                 audio[1][i] = sample[1];
             }
-            let silent = channel.muted || (any_solo && !channel.solo);
-            let angle = (channel.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
+            let silent = item.muted || (any_solo && !item.solo);
+            let angle = (item.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
             let volume = if silent {
                 0.0
             } else {
-                channel.volume * std::f32::consts::SQRT_2
+                item.volume * std::f32::consts::SQRT_2
             };
             self.instrument_mix.push((
-                channel.mixer_track.min(MAX_INSERT),
+                item.mixer_track,
                 [angle.cos() * volume, angle.sin() * volume],
                 audio,
             ));
@@ -2315,6 +2399,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::F64 => output_stream::<f64>(
                             &dev,
@@ -2331,6 +2416,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::I8 => output_stream::<i8>(
                             &dev,
@@ -2347,6 +2433,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::I16 => output_stream::<i16>(
                             &dev,
@@ -2363,6 +2450,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::I24 => output_stream::<cpal::I24>(
                             &dev,
@@ -2379,6 +2467,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::I32 => output_stream::<i32>(
                             &dev,
@@ -2395,6 +2484,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::I64 => output_stream::<i64>(
                             &dev,
@@ -2411,6 +2501,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::U8 => output_stream::<u8>(
                             &dev,
@@ -2427,6 +2518,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::U16 => output_stream::<u16>(
                             &dev,
@@ -2443,6 +2535,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::U24 => output_stream::<cpal::U24>(
                             &dev,
@@ -2459,6 +2552,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::U32 => output_stream::<u32>(
                             &dev,
@@ -2475,6 +2569,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         cpal::SampleFormat::U64 => output_stream::<u64>(
                             &dev,
@@ -2491,6 +2586,7 @@ impl AudioEngineHandle {
                             settings.metronome_track,
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
                         ),
                         _ => Err("Formato de salida no compatible".to_string()),
                     };
@@ -2679,6 +2775,7 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     metronome_track: usize,
     reset_plugins_on_transport: bool,
     play_truncated_notes_on_transport: bool,
+    multithread_generators: bool,
 ) -> Result<cpal::Stream, String> {
     use cpal::traits::DeviceTrait;
     const SCRATCH: usize = 2048;
@@ -2687,6 +2784,14 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     let mut core = AudioCore::new(sr, project);
     core.resampling_quality = resampling_quality;
     core.smart_disable = smart_disable;
+    core.multithread_generators = multithread_generators;
+    if multithread_generators {
+        // 3 hilos: de sobra para los pocos plugins aislados que suele haber a la vez, sin pasarse
+        // de hilos compitiendo por CPU con el propio hilo de audio.
+        core.generator_pool = Some(crate::parallel::WorkerPool::new(3, move || {
+            apply_audio_thread_priority(priority_level);
+        }));
+    }
     core.preview_track = preview_track;
     core.metronome_track = metronome_track;
     core.reset_plugins_on_transport = reset_plugins_on_transport;
