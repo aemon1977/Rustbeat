@@ -418,12 +418,14 @@ pub struct AudioCore {
     /// `generator_pool` en vez de uno detrás de otro. Por defecto `false`: así se ha comportado
     /// siempre Rustbeat, esto solo lo hace activable.
     pub multithread_generators: bool,
-    /// Reparte entre hilos las pistas del Mezclador de una misma tanda (`routing.levels`) cuyos
-    /// efectos están todos en un plugin aislado (en otro proceso): esas llamadas se bloquean
-    /// esperando su propio socket, así que varias a la vez de verdad solapan esa espera. Las
-    /// pistas con algún efecto nativo o en este mismo proceso siguen en el hilo de audio, igual
-    /// que toda la tanda si no llega a haber al menos dos pistas así. Por defecto `false`: así se
-    /// ha comportado siempre Rustbeat, esto solo lo hace activable.
+    /// Reparte entre hilos las pistas del Mezclador de una misma tanda (`routing.levels`) que
+    /// tengan al menos un plugin aislado (en otro proceso) y en las que todos sus plugins activos
+    /// lo sean: esas llamadas se bloquean esperando su propio socket, así que varias a la vez de
+    /// verdad solapan esa espera. Los efectos nativos de la misma pista no lo impiden (no hay
+    /// nada que esperar ahí). Una pista sin ningún plugin aislado, o que comparta la misma
+    /// instancia de plugin con otra de la tanda, se queda en el hilo de audio, igual que toda la
+    /// tanda si no llega a haber al menos dos pistas así. Por defecto `false`: así se ha
+    /// comportado siempre Rustbeat, esto solo lo hace activable.
     pub multithread_mixer: bool,
     /// `None` fuera del motor de audio real (p. ej. en tests que construyen `AudioCore` a mano):
     /// sin él, `render_instruments` simplemente no reparte nada y procesa en serie. `pub(crate)`
@@ -2526,6 +2528,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::F64 => output_stream::<f64>(
                             &dev,
@@ -2543,6 +2546,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I8 => output_stream::<i8>(
                             &dev,
@@ -2560,6 +2564,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I16 => output_stream::<i16>(
                             &dev,
@@ -2577,6 +2582,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I24 => output_stream::<cpal::I24>(
                             &dev,
@@ -2594,6 +2600,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I32 => output_stream::<i32>(
                             &dev,
@@ -2611,6 +2618,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I64 => output_stream::<i64>(
                             &dev,
@@ -2628,6 +2636,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U8 => output_stream::<u8>(
                             &dev,
@@ -2645,6 +2654,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U16 => output_stream::<u16>(
                             &dev,
@@ -2662,6 +2672,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U24 => output_stream::<cpal::U24>(
                             &dev,
@@ -2679,6 +2690,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U32 => output_stream::<u32>(
                             &dev,
@@ -2696,6 +2708,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U64 => output_stream::<u64>(
                             &dev,
@@ -2713,6 +2726,7 @@ impl AudioEngineHandle {
                             settings.reset_plugins_on_transport,
                             settings.play_truncated_notes_on_transport,
                             settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         _ => Err("Formato de salida no compatible".to_string()),
                     };
@@ -3104,6 +3118,7 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     reset_plugins_on_transport: bool,
     play_truncated_notes_on_transport: bool,
     multithread_generators: bool,
+    multithread_mixer: bool,
 ) -> Result<cpal::Stream, String> {
     use cpal::traits::DeviceTrait;
     const SCRATCH: usize = 2048;
@@ -3113,10 +3128,13 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     core.resampling_quality = resampling_quality;
     core.smart_disable = smart_disable;
     core.multithread_generators = multithread_generators;
-    if multithread_generators {
-        // 3 hilos: de sobra para los pocos plugins aislados que suele haber a la vez, sin pasarse
-        // de hilos compitiendo por CPU con el propio hilo de audio.
-        core.generator_pool = Some(crate::parallel::WorkerPool::new(3, move || {
+    core.multithread_mixer = multithread_mixer;
+    if multithread_generators || multithread_mixer {
+        // Entre 3 y 8 hilos según núcleos reales: cubre tanto los pocos plugins aislados de los
+        // generadores como, si también está activo, el reparto por tandas del Mezclador, sin
+        // pasarse de hilos compitiendo por CPU con el propio hilo de audio.
+        let threads = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).clamp(3, 8);
+        core.generator_pool = Some(crate::parallel::WorkerPool::new(threads, move || {
             apply_audio_thread_priority(priority_level);
         }));
     }
