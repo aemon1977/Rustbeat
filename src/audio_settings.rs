@@ -422,6 +422,35 @@ fn disabled_label_radio(ui: &mut egui::Ui, label: &str, mut checked: bool, why: 
         .on_disabled_hover_text(why);
 }
 
+/// Variante de `disabled_radio` para los desplegables de FL que no tienen motor detrás: el valor
+/// se ve dentro de un `fl_pill_combo` cerrado (en vez de incrustado en la etiqueta, como hace
+/// `disabled_radio` con sus "Puerto: 0"), para que el propio control se parezca al de la
+/// referencia aunque no haga nada. `show_ui` nunca llega a pintarse porque `add_enabled_ui(false)`
+/// desactiva la respuesta al clic antes de abrirlo.
+fn disabled_combo(ui: &mut egui::Ui, id: &str, value: &str, label: &str, why: &str) {
+    ui.add_enabled_ui(false, |ui| {
+        ui.horizontal(|ui| {
+            theme::fl_pill_combo(id, value, 140.0).show_ui(ui, |_| {});
+            ui.label(label);
+        })
+    })
+    .response
+    .on_disabled_hover_text(why);
+}
+
+/// Variante de `disabled_radio` para los sliders de FL que no tienen motor detrás (PPI, Suavizado,
+/// velocidad de scroll horizontal...).
+fn disabled_slider(ui: &mut egui::Ui, mut value: f32, range: std::ops::RangeInclusive<f32>, label: &str, why: &str) {
+    ui.add_enabled_ui(false, |ui| {
+        ui.horizontal(|ui| {
+            theme::fl_offset_slider(ui, &mut value, range);
+            ui.label(label);
+        })
+    })
+    .response
+    .on_disabled_hover_text(why);
+}
+
 /// Combo con todas las pistas posibles del Mezclador (0 = Maestro). Sin acceso al proyecto desde
 /// este diálogo (son preferencias del dispositivo, no del `.flrs` abierto), así que solo puede
 /// mostrar números, no los nombres reales que le haya puesto el usuario a cada pista.
@@ -848,6 +877,12 @@ impl Dialog {
                     self.show_general_tab(ui);
                     return;
                 }
+                // Mismo motivo que el `ScrollArea` de `show_general_tab`: a más del 100% de
+                // escala de interfaz (Ajustes > General), esta pestaña ya no cabe entera en
+                // pantallas de ~900 px y sin esto el botón «Guardar configuración» quedaba
+                // inalcanzable, cortado fuera de la ventana sin barra para bajar hasta él.
+                let max_height = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 35.0).max(200.0);
+                egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
                 theme::fl_section_card(ui, "Entrada / salida", |ui| {
                 #[cfg(all(windows, feature = "asio"))]
                 {
@@ -1327,6 +1362,7 @@ impl Dialog {
                     };
                 }
                 ui.label(&self.message);
+                });
             });
         open
     }
@@ -1359,10 +1395,11 @@ impl Dialog {
                 .response
         };
 
-        // Mismo tope que `Dialog::show` le puso a la ventana (ver ese comentario): si el
-        // contenido no cabe entero en la pantalla real, que se recorte con una barra de
-        // desplazamiento en vez de quedar simplemente invisible por debajo del borde.
-        let max_height = (ui.ctx().content_rect().height() - 40.0).max(300.0);
+        // Medido desde donde el cursor ya está (no desde arriba del todo de la pantalla, como
+        // hacía antes): si no, a más del 100% de escala de interfaz (Ajustes > General) la
+        // ventana intentaba crecer más allá del borde inferior real de la pantalla por el hueco
+        // que ya ocupaba la fila de pestañas encima.
+        let max_height = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 35.0).max(200.0);
         egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
         theme::fl_section_card(ui, "Salida", |ui| {
                 egui::Frame::new().fill(theme::BG_WELL).corner_radius(4).inner_margin(6.0).show(ui, |ui| {
@@ -1586,40 +1623,49 @@ impl Dialog {
         egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
             theme::fl_section_card(ui, "Mostrar", |ui| {
                 // Esta es la fila que en FL es "Sistema: GUI Principal" + el slider de PPI debajo:
-                // aquí no hace falta el PPI real de la pantalla (egui ya parte del escalado del
-                // sistema), así que las dos se combinan en un único factor de escala.
+                // el combo es el control real (lo que de verdad cambia la escala); el slider de
+                // debajo es un placeholder, porque egui ya parte del escalado del sistema y no
+                // necesita el PPI real de la pantalla para nada.
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut self.settings.general.ui_scale_percent).range(50..=300).suffix("%").update_while_editing(false));
                     ui.label("Escala de la interfaz (GUI principal)");
                 }).response.on_hover_text("Multiplica el tamaño de toda la interfaz (zoom de egui). 100% = tamaño normal. Se aplica al soltar, no mientras arrastras el número.");
-                disabled_radio(ui, false, "Ventanas pop-up: normal", "No implementado: los menús emergentes de Rustbeat no tienen estilos alternativos.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Herramientas: normal", "No implementado: no hay un estilo de ventana «herramienta» distinto del normal.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Ventanas transparentes: apagado", "No implementado: las ventanas de Rustbeat son siempre opacas.", theme::FL_GREEN);
+                disabled_slider(ui, 96.0, 72.0..=240.0, "PPI de la pantalla", "No implementado: no hace falta, el control de arriba («Escala de la interfaz») ya cubre lo mismo sin necesitar el PPI real.");
+                disabled_combo(ui, "general_popup", "Normal", "Ventanas pop-up", "No implementado: los menús emergentes de Rustbeat no tienen estilos alternativos.");
+                disabled_combo(ui, "general_tools", "Normal", "Herramientas", "No implementado: no hay un estilo de ventana «herramienta» distinto del normal.");
+                disabled_combo(ui, "general_transp_win", "Apagado", "Ventanas transparentes", "No implementado: las ventanas de Rustbeat son siempre opacas.");
                 theme::fl_radio_row(ui, &mut self.settings.general.animations_enabled, "Animaciones de la interfaz", theme::FL_GREEN)
-                    .on_hover_text("Anima las transiciones de paneles y ventanas (egui). Apagarlo las hace instantáneas. Una sola casilla en vez de las tres de FL (Animaciones/Suavizado/frecuencia de refresco): Rustbeat no distingue esos matices.");
-                disabled_radio(ui, false, "Forzar refresco de la interfaz", "No implementado: Rustbeat no tiene ese modo de repintado aparte.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Menús transparentes", "No implementado: los menús no admiten transparencia en Rustbeat todavía.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Línea gruesa", "No implementado: no hay un grosor de línea de interfaz ajustable.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Alta visibilidad", "No implementado: no hay un tema de alto contraste aparte del habitual.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Formas de onda coloridas", "No implementado: las formas de onda usan un único color por pista todavía.", theme::FL_GREEN);
+                    .on_hover_text("Anima las transiciones de paneles y ventanas (egui). Apagarlo las hace instantáneas. Un solo control en vez de los tres de FL (Animaciones/Suavizado/frecuencia de refresco): Rustbeat no distingue esos matices.");
+                disabled_slider(ui, 0.0, 0.0..=1.0, "Suavizado", "No implementado: la casilla «Animaciones de la interfaz» de arriba ya es todo o nada, sin un grado intermedio.");
+                disabled_combo(ui, "general_anim_rate", "Normal", "Animation refresh rate", "No implementado: no hay una frecuencia de refresco de animaciones que ajustar aparte.");
+                ui.columns(2, |cols| {
+                    disabled_radio(&mut cols[0], false, "Forzar refresco de la interfaz", "No implementado: Rustbeat no tiene ese modo de repintado aparte.", theme::FL_GREEN);
+                    disabled_radio(&mut cols[1], false, "Menús transparentes", "No implementado: los menús no admiten transparencia en Rustbeat todavía.", theme::FL_GREEN);
+                });
+                ui.columns(2, |cols| {
+                    disabled_radio(&mut cols[0], false, "Línea gruesa", "No implementado: no hay un grosor de línea de interfaz ajustable.", theme::FL_GREEN);
+                    disabled_radio(&mut cols[1], false, "Alta visibilidad", "No implementado: no hay un tema de alto contraste aparte del habitual.", theme::FL_GREEN);
+                });
+                disabled_combo(ui, "general_wave_color", "Apagado", "Formas de onda coloridas", "No implementado: las formas de onda usan un único color por pista todavía.");
             });
             theme::fl_section_card(ui, "Idioma", |ui| {
-                disabled_radio(ui, false, "Idioma de la interfaz: Español", "No implementado: Rustbeat solo tiene textos en español; no hay sistema de idiomas (añadir uno es decisión tuya, no de esta pestaña).", theme::FL_GREEN);
-                disabled_radio(ui, false, "Nombres de nota: inglés (C, D, E...)", "Ya hay nombres de nota en el piano roll y en los editores de plugin, siempre en letras inglesas; no hay forma de pasarlos a solfeo (Do, Re, Mi...).", theme::FL_GREEN);
-                disabled_radio(ui, false, "Notación: sostenidos (C#, D#...)", "Ya hay nombres de nota con sostenidos; no hay forma de pasarlos a bemoles (Db, Eb...).", theme::FL_GREEN);
+                disabled_combo(ui, "general_lang", "Español", "Idioma", "No implementado: Rustbeat solo tiene textos en español; no hay ningún sistema de idiomas.");
+                disabled_combo(ui, "general_note_names", "Inglés", "Notas", "Ya hay nombres de nota en el piano roll y en los editores de plugin, siempre en letras inglesas (C, D, E...); no hay forma de pasarlos a solfeo (Do, Re, Mi...).");
+                disabled_combo(ui, "general_sharps", "Sostenidos - #", "Negras", "Ya hay nombres de nota con sostenidos (C#, D#...); no hay forma de pasarlos a bemoles (Db, Eb...).");
                 if ui.add_enabled(false, egui::Button::new("Actualizar idiomas")).on_disabled_hover_text("No implementado: no hay sistema de idiomas que actualizar.").clicked() {}
             });
             theme::fl_section_card(ui, "Entrada", |ui| {
                 ui.horizontal(|ui| {
-                    disabled_radio(ui, false, "Mouse multi-botón: optimizar a (genérico)", "No implementado: Rustbeat no distingue perfiles de ratón.", theme::FL_GREEN);
+                    disabled_combo(ui, "general_mouse_opt", "(genérico)", "Optimizar a", "No implementado: Rustbeat no distingue perfiles de ratón.");
                     if ui.add_enabled(false, egui::Button::new("Gestionar atajos")).on_disabled_hover_text("No implementado: los atajos de teclado están fijos en el código, no hay un editor de atajos todavía.").clicked() {}
                 });
                 disabled_radio(ui, false, "Gestos y funciones especiales del ratón", "No implementado: Rustbeat no distingue gestos, solo clic/arrastre/rueda normales.", theme::FL_GREEN);
                 disabled_radio(ui, true, "Botones del ratón en el secuenciador por pasos", "Ya se usa: clic izquierdo activa un paso, clic derecho (o arrastrar con él mantenido) lo borra. No hay un tercer modo (p. ej. niveles de velocidad por botón) que configurar aparte de esos dos.", theme::FL_GREEN);
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut self.settings.general.scroll_speed).range(1.0..=200.0).update_while_editing(false));
-                    ui.label("Velocidad de desplazamiento (rueda del ratón)");
-                }).response.on_hover_text("Multiplica cuánto se mueve cada paso de la rueda del ratón (listas, Playlist, Piano Roll...). Mayús+rueda desplaza en horizontal con esta misma velocidad: no hay un ajuste aparte para eso.");
+                    ui.label("Velocidad de desplazamiento vertical");
+                }).response.on_hover_text("Multiplica cuánto se mueve cada paso de la rueda del ratón (listas, Playlist, Piano Roll...).");
+                disabled_slider(ui, 120.0, 1.0..=200.0, "Velocidad de desplazamiento horizontal", "No implementado como ajuste aparte: Mayús+rueda ya desplaza en horizontal, pero con la misma velocidad que el control vertical de arriba.");
                 disabled_radio(ui, false, "Invertir botones del lápiz", "No implementado: no hay soporte de tableta/lápiz todavía.", theme::FL_GREEN);
             });
             theme::fl_section_card(ui, "Historial de deshacer", |ui| {
@@ -1635,28 +1681,30 @@ impl Dialog {
                 disabled_radio(ui, false, "Mostrar historial de deshacer en el navegador", "No implementado: no hay una vista de lista del historial, solo deshacer/rehacer paso a paso.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Mostrar cambios recientes arriba", "No implementado: no hay ninguna vista de lista del historial todavía.", theme::FL_GREEN);
             });
-            theme::fl_section_card(ui, "Avisos", |ui| {
+            theme::fl_section_card(ui, "Hints and warnings", |ui| {
                 if ui.add_enabled(false, egui::Button::new("Gestionar mensajes")).on_disabled_hover_text("No implementado: Rustbeat no tiene avisos reactivables desde aquí.").clicked() {}
-                disabled_radio(ui, false, "Alerta de tamaño de proyecto: apagada", "No implementado: no hay ningún aviso de tamaño de proyecto todavía.", theme::FL_GREEN);
+                disabled_combo(ui, "general_project_size", "Apagada", "Alerta de tamaño de proyecto", "No implementado: no hay ningún aviso de tamaño de proyecto todavía.");
             });
             theme::fl_section_card(ui, "Sistema", |ui| {
-                disabled_radio(ui, false, "Asociar archivos de proyecto con Rustbeat", "No implementado: cambiar asociaciones de archivo del sistema operativo necesita tu decisión explícita primero.", theme::FL_GREEN);
+                disabled_radio(ui, false, "Asociar archivos de proyecto con Rustbeat", "No implementado: Rustbeat no registra asociaciones de archivo con el sistema operativo.", theme::FL_GREEN);
             });
             theme::fl_section_card(ui, "Actualizaciones y privacidad", |ui| {
-                disabled_radio(ui, false, "Comprobación automática de actualizaciones", "No implementado: no hay ningún servidor de actualizaciones, y añadir llamadas de red necesita tu decisión explícita primero.", theme::FL_GREEN);
+                disabled_radio(ui, false, "Comprobación automática de actualizaciones", "No implementado: Rustbeat no tiene ningún servidor de actualizaciones.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Descarga automática de actualizaciones", "No implementado: por lo mismo, sin servidor de actualizaciones.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Enviar datos de uso", "No implementado: Rustbeat no manda telemetría a ningún sitio; eso también necesita tu decisión explícita primero.", theme::FL_GREEN);
+                disabled_radio(ui, false, "Enviar datos de uso", "No implementado: Rustbeat no manda telemetría a ningún sitio.", theme::FL_GREEN);
                 if ui.add_enabled(false, egui::Button::new("Más información...")).on_disabled_hover_text("No implementado: no hay página de privacidad propia que enlazar.").clicked() {}
             });
             theme::fl_section_card(ui, "Misceláneo", |ui| {
-                disabled_radio(ui, false, "Autonombrar canales", "No implementado: los canales nuevos se crean con un nombre genérico, sin detectar el del plugin o la muestra.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Autonombrar ranuras de efectos", "No implementado: las ranuras del Mezclador se crean con un nombre genérico.", theme::FL_GREEN);
+                disabled_radio(ui, true, "Autonombrar canales", "Ya pasa siempre: un canal nuevo toma el nombre de la muestra, el preset o el plugin con el que se crea.", theme::FL_GREEN);
+                disabled_radio(ui, false, "Autonombrar ranuras de efectos", "No implementado: una ranura de efecto no tiene nombre propio editable, siempre muestra el tipo de efecto (Reverb, Chorus...).", theme::FL_GREEN);
                 disabled_radio(ui, false, "Autocontraer canales vacíos", "No implementado: el Channel Rack no contrae canales automáticamente.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Autoseleccionar módulos vinculados", "No implementado: seleccionar un canal no cambia el plugin visible en otra ventana.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Autozoom en el piano roll", "No implementado: el piano roll no ajusta el zoom solo.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Barras de scroll pequeñas", "No implementado: las barras de desplazamiento tienen un único tamaño.", theme::FL_GREEN);
-                disabled_radio(ui, true, "Desacoplar plugins nuevos", "Ya pasa siempre con los VST3/CLAP que traen su propia interfaz: se abren en su propia ventana de sistema aparte (X11), nunca incrustados dentro de Rustbeat. Los efectos propios de Rustbeat (EQ, compresor...) sí usan una ventana interna, pero esos no son \"plugins\" en ese sentido.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Abrir plugins desacoplados con la ventana de Rustbeat", "No implementado: cada editor es una ventana X11 independiente, no se minimiza ni se restaura junto a la ventana principal de Rustbeat.", theme::FL_GREEN);
+                ui.columns(2, |cols| {
+                    disabled_radio(&mut cols[0], true, "Desacoplar plugins nuevos", "Ya pasa siempre con los VST3/CLAP que traen su propia interfaz: se abren en su propia ventana del sistema operativo, nunca incrustados dentro de Rustbeat. Los efectos propios de Rustbeat (EQ, compresor...) sí usan una ventana interna, pero esos no son \"plugins\" en ese sentido.", theme::FL_GREEN);
+                    disabled_radio(&mut cols[1], false, "Abrir plugins desacoplados con la ventana de Rustbeat", "No implementado: cada editor es una ventana del sistema independiente, no se minimiza ni se restaura junto a la ventana principal de Rustbeat.", theme::FL_GREEN);
+                });
                 theme::fl_radio_row(ui, &mut self.settings.general.typing_priority_by_default, "Teclado como piano (TECL) al arrancar", theme::FL_GREEN)
                     .on_hover_text("Estado inicial del botón «TECL» (escribir con el teclado del ordenador toca el piano) al abrir Rustbeat. Se puede seguir cambiando en caliente con ese botón o Ctrl+T; esto solo decide con qué arranca. Se aplica en el próximo arranque.");
                 disabled_radio(ui, false, "Escala de medidor alterna", "No implementado: los medidores de nivel solo tienen una escala.", theme::FL_GREEN);
@@ -1669,7 +1717,7 @@ impl Dialog {
                 disabled_radio(ui, true, "Crear clips de automatización en la posición de reproducción", "Ya es así siempre: un clip de automatización nuevo se crea en el compás donde está la reproducción ahora mismo, no hay otro modo que elegir.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Seleccionar el primer canal con notas al cambiar de patrón", "No implementado: cambiar de patrón no toca el canal seleccionado.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Limitar editores de plugin abiertos a la vez", "No implementado: no hay límite al número de ventanas de plugin abiertas.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Plantilla por defecto: (ninguna)", "No implementado: el menú ARCHIVO > Nuevo desde plantilla muestra sus 5 plantillas como botones sueltos, sin una preseleccionada por defecto.", theme::FL_GREEN);
+                disabled_combo(ui, "general_default_template", "(ninguna)", "Plantilla por defecto", "No implementado: el menú ARCHIVO > Nuevo desde plantilla muestra sus 5 plantillas como botones sueltos, sin una preseleccionada por defecto.");
                 ui.horizontal(|ui| {
                     theme::fl_pill_combo("general_startup_project", &self.settings.general.startup_project, 140.0)
                         .show_ui(ui, |ui| {
@@ -1684,13 +1732,15 @@ impl Dialog {
                 disabled_radio(ui, false, "No limitar ventanas a la pantalla", "No implementado: las ventanas de Rustbeat siempre se recolocan dentro de la pantalla.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Vista previa rápida de la muestra", "No implementado: la preescucha del navegador de muestras carga el archivo entero igual que al añadirlo.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Mantener audios grandes en disco", "No implementado: todas las muestras se cargan enteras en memoria, sin modo de transmisión desde disco.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Leer tempo de la muestra", "No implementado: importar una muestra no detecta ni aplica su tempo.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Leer nota fundamental de la muestra", "No implementado: importar una muestra no detecta su nota fundamental.", theme::FL_GREEN);
+                ui.columns(2, |cols| {
+                    disabled_radio(&mut cols[0], false, "Leer tempo de la muestra", "No implementado: importar una muestra no detecta ni aplica su tempo.", theme::FL_GREEN);
+                    disabled_radio(&mut cols[1], false, "Leer nota fundamental de la muestra", "No implementado: importar una muestra no detecta su nota fundamental.", theme::FL_GREEN);
+                });
                 disabled_radio(ui, false, "Inicializar controles automáticamente", "No implementado: los controles de un plugin nuevo se quedan en lo que traiga el propio plugin.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Forzar plan de energía de alto rendimiento", "No implementado: Rustbeat no toca la configuración de energía del sistema operativo.", theme::FL_GREEN);
                 disabled_radio(ui, false, "Carga de muestras del proyecto en varios hilos", "No implementado: las muestras del proyecto se cargan una detrás de otra en el hilo principal.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Tamaño de cursores del sistema: normal", "No implementado: se usa siempre el cursor del sistema, sin ajuste de tamaño propio.", theme::FL_GREEN);
-                disabled_radio(ui, false, "Escalado legacy: apagado", "No implementado: solo hay un modo de escalado de interfaz (ver «Escala de la interfaz» en Mostrar).", theme::FL_GREEN);
+                disabled_combo(ui, "general_cursor_size", "Normal", "Tamaño de cursores del sistema", "No implementado: se usa siempre el cursor del sistema, sin ajuste de tamaño propio.");
+                disabled_combo(ui, "general_legacy_scaling", "Apagado", "Escalado legacy", "No implementado: solo hay un modo de escalado de interfaz (ver «Escala de la interfaz» en Mostrar).");
                 if ui.add_enabled(false, egui::Button::new("Mostrar ayuda en un navegador")).on_disabled_hover_text("No implementado: no hay manual propio publicado; la única ayuda integrada es la guía rápida (OPCIONES > Guía rápida), que se abre dentro de Rustbeat, no en un navegador.").clicked() {}
             });
         });
