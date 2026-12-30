@@ -43,16 +43,16 @@ fn main() {
     // Directory where bindings and library are created
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("bad path"));
 
-    // Check if library exists,
-    // if it doesn't create it
-    let mut lib_path = out_dir.clone();
-    lib_path.push("libasio.a");
-    if !lib_path.exists() {
-        if is_msvc {
-            invoke_vcvars_if_not_set();
-        }
-        create_lib(&cpal_asio_dir);
+    // PARCHE RUSTBEAT: antes solo se llamaba si "libasio.a" no existía todavía en OUT_DIR, pero
+    // es `create_lib` (vía `cc`, con `cpp_link_stdlib_static(true)`) quien emite la instrucción
+    // `cargo:rustc-link-lib=static=stdc++`: si se salta porque el .a de una compilación anterior
+    // seguía ahí, esa instrucción no se vuelve a imprimir en esta pasada y libstdc++ desaparece
+    // del enlace final (síntoma: `__gxx_personality_seh0`/`operator delete[]` indefinidos).
+    // Cargo ya decide por su cuenta cuándo hace falta volver a ejecutar el build script entero.
+    if is_msvc {
+        invoke_vcvars_if_not_set();
     }
+    create_lib(&cpal_asio_dir);
 
     // Print out links to needed libraries
     println!("cargo:rustc-link-lib=dylib=advapi32");
@@ -61,6 +61,20 @@ fn main() {
     println!("cargo:rustc-link-search={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=asio");
     println!("cargo:rustc-cfg=asio");
+    if !is_msvc {
+        // PARCHE RUSTBEAT: libstdc++.a de esta distribución MinGW (WinLibs "MCF") necesita a su
+        // vez el modelo de hilos MCF propio (_MCF_mutex_lock_slow y similares: tanto su propia
+        // emutls.o como el de gcc_eh los usan). Estática, no la .dll.a, para no depender en
+        // runtime de una DLL que no viene en un Windows normal. "-bundle" importa: en estático sin
+        // él, cada lib se empaqueta dentro del .rlib de asio-sys, que en el enlace final queda
+        // antes que libstdc++ — con -bundle se registra "por nombre" y se resuelve de verdad al
+        // enlazar el binario final, donde hace falta.
+        if let Some(dir) = find_static_lib_dir("libmcfgthread.a") {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rustc-link-lib=static:-bundle=gcc_eh");
+            println!("cargo:rustc-link-lib=static:-bundle=mcfgthread");
+        }
+    }
 
     // Check if bindings exist
     // If they don't create them
@@ -71,6 +85,23 @@ fn main() {
             invoke_vcvars_if_not_set();
         }
         create_bindings(&cpal_asio_dir);
+    }
+}
+
+/// PARCHE RUSTBEAT: carpeta donde el g++ en uso tiene de verdad el fichero dado, preguntándoselo
+/// a él (`--print-file-name`) en vez de adivinar la instalación de MinGW de cada máquina.
+fn find_static_lib_dir(file_name: &str) -> Option<PathBuf> {
+    let compiler = cc::Build::new().cpp(true).get_compiler();
+    let output = Command::new(compiler.path())
+        .arg(format!("--print-file-name={file_name}"))
+        .output()
+        .ok()?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let path = PathBuf::from(printed.trim());
+    if path.is_absolute() && path.exists() {
+        path.parent().map(Path::to_path_buf)
+    } else {
+        None
     }
 }
 
@@ -191,7 +222,7 @@ fn create_bindings(cpal_asio_dir: &PathBuf) {
     // The bindgen::Builder is the main entry point
     // to bindgen, and lets you build up options for
     // the resulting bindings.
-    let bindings = bindgen::Builder::default()
+    let mut builder = bindgen::Builder::default()
         // The input header we would like to generate
         // bindings for.
         .header(asio_header)
@@ -201,12 +232,31 @@ fn create_bindings(cpal_asio_dir: &PathBuf) {
         .clang_arg("-x")
         .clang_arg("c++")
         .clang_arg("-std=c++14")
+        // PARCHE RUSTBEAT: sin esto, en toolchain GNU/MinGW (sin MSVC) libclang usa su propio
+        // triple por defecto (normalmente MSVC), y entonces sus propias cabeceras de intrínsecos
+        // x86 (mmintrin.h, etc.) asumen vectores que ese triple no habilita: "__v8hi" se queda en
+        // "short" en vez de en el vector real, y revienta con "first two arguments to
+        // '__builtin_shufflevector' must be vectors". TARGET es el triple real de esta compilación
+        // (cargo ya lo exporta), así que clang configura los builtins igual que el propio rustc.
+        .clang_arg(format!("--target={}", env::var("TARGET").expect("TARGET sin definir")))
         // PARCHE RUSTBEAT: mismo motivo que en create_lib, para que bindgen encuentre
         // "host/pc/asiolist.h" (ruta relativa a la raíz del SDK).
         .clang_arg(format!("-I{}", cpal_asio_dir.display()))
         .clang_arg(format!("-I{}/{}", cpal_asio_dir.display(), "host/pc"))
         .clang_arg(format!("-I{}/{}", cpal_asio_dir.display(), "host"))
-        .clang_arg(format!("-I{}/{}", cpal_asio_dir.display(), "common"))
+        .clang_arg(format!("-I{}/{}", cpal_asio_dir.display(), "common"));
+    // PARCHE RUSTBEAT: en GNU/MinGW, libclang (usado solo aquí, para generar los bindings) no
+    // encuentra las cabeceras de la biblioteca estándar de C++ de MinGW por su cuenta. No se puede
+    // usar CPLUS_INCLUDE_PATH para esto: esa variable también la lee el g++ real que compila las
+    // .cpp del SDK en create_lib, y mezclar ahí las cabeceras de intrínsecos propias de Clang (que
+    // necesita este bindgen) rompe esa compilación real. Por eso esta ruta va en una variable
+    // propia, que solo miramos aquí.
+    if let Ok(extra) = env::var("RUSTBEAT_ASIO_BINDGEN_INCLUDES") {
+        for dir in extra.split(';').filter(|s| !s.is_empty()) {
+            builder = builder.clang_arg(format!("-I{dir}"));
+        }
+    }
+    let bindings = builder
         // PARCHE RUSTBEAT: clang (bindgen) y g++ (la compilación real) no calculan igual el
         // layout de AsioDrivers, una clase C++ con herencia; con el campo expuesto, Rust leía
         // mal su desplazamiento (index out of bounds en el assert de offset_of! generado).

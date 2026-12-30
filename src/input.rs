@@ -11,6 +11,9 @@ pub struct MidiNote {
     pub note: i32,
     /// 0.0 = nota soltada
     pub velocity: f32,
+    /// Canal MIDI crudo (0..=15), para que la interfaz pueda distinguir notas de control (salto de
+    /// marcador, silenciado de generador) de notas musicales normales: ver `App::record_midi_notes`.
+    pub channel: u8,
 }
 
 /// Mensaje de canal validado. Los datos no pueden contener bytes de estado.
@@ -51,39 +54,94 @@ pub fn parse_midi(msg: &[u8]) -> Option<MidiNote> {
     Some(MidiNote {
         note: message.data1 as i32,
         velocity,
+        channel: message.status & 0x0f,
     })
 }
 
+/// Mensajes de tiempo real (byte suelto, sin datos): lo único que hace falta para la
+/// sincronización externa. `parse_message` los descarta a propósito (no son mensajes de canal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockEvent {
+    /// 0xF8: un tick de reloj MIDI (24 por negra).
+    Tick,
+    /// 0xFA: arrancar desde el principio.
+    Start,
+    /// 0xFB: continuar desde donde estaba.
+    Continue,
+    /// 0xFC: parar.
+    Stop,
+}
+
+fn parse_realtime(byte: u8) -> Option<ClockEvent> {
+    match byte {
+        0xf8 => Some(ClockEvent::Tick),
+        0xfa => Some(ClockEvent::Start),
+        0xfb => Some(ClockEvent::Continue),
+        0xfc => Some(ClockEvent::Stop),
+        _ => None,
+    }
+}
+
 pub struct MidiHub {
-    connections: Vec<MidiInputConnection<()>>,
+    connections: Vec<(String, MidiInputConnection<()>)>,
+    /// Puertos detectados a los que sí se pudo conectar.
     pub ports: Vec<String>,
+    /// Puertos que el sistema listó pero fallaron al conectar (para el badge "FAIL" del diálogo).
+    pub failed_ports: Vec<String>,
+    /// Puertos detectados pero desactivados por el usuario, sin ni siquiera intentar conectarlos.
+    /// Aparte de `ports`/`failed_ports` para que el diálogo los siga listando (si no, un puerto
+    /// desactivado desaparecía de la vista y no había forma de reactivarlo).
+    pub disabled_ports: Vec<String>,
     /// Copia de las notas para la interfaz (grabación en Piano Roll).
     pub events: Receiver<MidiNote>,
     events_tx: Sender<MidiNote>,
     pub controls: Receiver<MidiMessage>,
     controls_tx: Sender<MidiMessage>,
+    /// Solo llega algo aquí del puerto marcado como fuente de sincronización externa.
+    /// El instante va con cada evento porque lo pone el propio hilo de midir, en cuanto llega el
+    /// byte: `update()` en `main.rs` solo los drena cada 16-250 ms, y varios ticks a la vez con la
+    /// hora de cuando se procesan (no de cuando llegaron) arruinaría la estimación del BPM externo.
+    pub clock: Receiver<(std::time::Instant, ClockEvent)>,
+    clock_tx: Sender<(std::time::Instant, ClockEvent)>,
 }
 
 impl MidiHub {
     pub fn new(audio_tx: Sender<AudioCommand>) -> Self {
         let (events_tx, events) = unbounded();
         let (controls_tx, controls) = crossbeam_channel::bounded(1024);
+        let (clock_tx, clock) = crossbeam_channel::bounded(256);
         let mut hub = Self {
             connections: Vec::new(),
             ports: Vec::new(),
+            failed_ports: Vec::new(),
+            disabled_ports: Vec::new(),
             events,
             events_tx,
             controls_tx,
             controls,
+            clock_tx,
+            clock,
         };
-        hub.rescan(audio_tx);
+        hub.rescan(audio_tx, &std::collections::BTreeMap::new(), None);
         hub
     }
 
-    /// Conecta todas las entradas MIDI disponibles.
-    pub fn rescan(&mut self, audio_tx: Sender<AudioCommand>) {
+    /// Conecta las entradas MIDI detectadas, salvo las que `enabled` marca explícitamente como
+    /// desactivadas (un puerto que no está en el mapa se trata como activado, para que un
+    /// controlador recién enchufado funcione sin tener que ir a activarlo a mano). El puerto
+    /// `sync_source`, si lo hay, recibe también los mensajes de tiempo real (reloj/transporte)
+    /// que los demás descartan con `Ignore::All` (ruido para ellos, y la mayoría de controladores
+    /// no los manda nunca de todos modos).
+    pub fn rescan(
+        &mut self,
+        audio_tx: Sender<AudioCommand>,
+        enabled: &std::collections::BTreeMap<String, bool>,
+        sync_source: Option<&str>,
+    ) {
         self.connections.clear();
         self.ports.clear();
+        self.failed_ports.clear();
+        self.disabled_ports.clear();
         let Ok(probe) = MidiInput::new("Rustbeat") else {
             return;
         };
@@ -91,16 +149,38 @@ impl MidiHub {
             let name = probe
                 .port_name(&port)
                 .unwrap_or_else(|_| "Entrada MIDI".into());
+            // Mismo motivo que en `midi_output_devices`: en ALSA el propio cliente Rustbeat (esta
+            // entrada u otra, o la salida de `MasterSyncSender`) puede aparecer en su propia lista
+            // de puertos; conectarse a sí mismo sería un bucle de reenvío sin sentido.
+            if name.contains("Rustbeat") {
+                continue;
+            }
+            if !enabled.get(&name).copied().unwrap_or(true) {
+                self.disabled_ports.push(name);
+                continue;
+            }
             let Ok(mut input) = MidiInput::new("Rustbeat") else {
                 continue;
             };
-            input.ignore(Ignore::All);
+            let is_sync_source = sync_source == Some(name.as_str());
+            // Ignore::None también deja pasar SysEx, pero el único consumidor de este puerto en
+            // ese caso es parse_realtime/parse_message, que lo ignoran sin más.
+            input.ignore(if is_sync_source { Ignore::None } else { Ignore::All });
             let (audio, ui) = (audio_tx.clone(), self.events_tx.clone());
             let (controls, overflow) = (self.controls_tx.clone(), self.controls.clone());
+            let clock = self.clock_tx.clone();
             let connection = input.connect(
                 &port,
                 "rustbeat-in",
                 move |_, msg, _| {
+                    if is_sync_source {
+                        if let Some(&byte) = msg.first() {
+                            if let Some(event) = parse_realtime(byte) {
+                                let _ = clock.try_send((std::time::Instant::now(), event));
+                                return;
+                            }
+                        }
+                    }
                     if let Some(message) = parse_message(msg) {
                         let _ = audio.send(AudioCommand::MidiInput(message));
                         if message.status & 0xf0 == 0xb0 {
@@ -118,9 +198,12 @@ impl MidiHub {
                 },
                 (),
             );
-            if let Ok(c) = connection {
-                self.connections.push(c);
-                self.ports.push(name);
+            match connection {
+                Ok(c) => {
+                    self.connections.push((name.clone(), c));
+                    self.ports.push(name);
+                }
+                Err(_) => self.failed_ports.push(name),
             }
         }
     }
@@ -131,6 +214,22 @@ pub fn spanish_device_name(name: &str) -> String {
         "Default Audio Device" => "Dispositivo de audio predeterminado".into(),
         other => other.into(),
     }
+}
+
+/// Puertos de salida MIDI reales del sistema, para la lista "Salida" del diálogo de ajustes.
+pub fn midi_output_devices() -> Vec<String> {
+    let Ok(output) = midir::MidiOutput::new("Rustbeat") else {
+        return Vec::new();
+    };
+    output
+        .ports()
+        .iter()
+        .filter_map(|p| output.port_name(p).ok())
+        // En ALSA, cualquier cliente con un puerto abierto (incluido el propio Rustbeat, por sus
+        // conexiones de entrada en `MidiHub::rescan`) sale en la enumeración de "destinos" de
+        // salida. Mandarse el reloj a uno mismo no tiene sentido y además es un bucle.
+        .filter(|name| !name.contains("Rustbeat"))
+        .collect()
 }
 
 #[derive(Clone, Debug)]

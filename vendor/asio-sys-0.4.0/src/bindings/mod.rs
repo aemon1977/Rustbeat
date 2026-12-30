@@ -383,6 +383,22 @@ struct DriverEventCallback(Arc<dyn Fn(AsioDriverEvent) -> bool + Send + Sync>);
 static DRIVER_EVENT_CALLBACKS: Mutex<Vec<(DriverEventCallbackId, DriverEventCallback)>> =
     Mutex::new(Vec::new());
 
+/// Open the driver's own settings window, if it has one (PARCHE RUSTBEAT: botón "Mostrar panel
+/// ASIO" en Ajustes de audio). A diferencia de `Driver::control_panel`, esta función libre no
+/// necesita un `Driver`/`Asio` propio: llama directamente a la función C `show_control_panel()`,
+/// que reenvía a `ASIOControlPanel()` sobre el único driver que haya cargado el proceso (sea quien
+/// sea quien lo cargó, p. ej. el host ASIO de cpal) — así Rustbeat no necesita su propia instancia
+/// de `Asio`/`Driver` en paralelo a la de cpal, lo que sería inseguro mientras cpal tiene un
+/// `Stream` abierto (ASIO solo admite un driver cargado a la vez por proceso).
+/// SIN VERIFICAR: no hay forma de comprobar aquí si `ASIOControlPanel()` (y, por debajo,
+/// `theAsioDriver->controlPanel()`) gestiona con seguridad el caso de que no haya ningún driver
+/// cargado todavía (puntero nulo) — el SDK de Steinberg no es redistribuible y no está en este
+/// repositorio para inspeccionarlo, y no hay hardware Windows a mano para probarlo. Por eso quien
+/// llame a esto debe asegurarse antes de que haya un `Stream` de cpal con ASIO ya abierto.
+pub fn show_control_panel() -> Result<(), AsioError> {
+    unsafe { asio_result!(ai::show_control_panel()) }
+}
+
 impl Asio {
     /// Initialise the ASIO API.
     pub fn new() -> Self {

@@ -5,6 +5,17 @@ use crate::model::{
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+/// Interpolación cúbica de Catmull-Rom entre `p1` y `p2` (con los vecinos `p0`/`p3` para la
+/// tangente), `t` en 0..1. Menos aliasing que la lineal al reproducir una muestra transpuesta.
+#[inline]
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = -0.5 * p0 + 0.5 * p2;
+    let d = p1;
+    ((a * t + b) * t + c) * t + d
+}
+
 #[inline]
 pub fn osc_sample(wave: OscWaveform, phase: f32) -> f32 {
     let p = phase.fract();
@@ -563,6 +574,7 @@ pub struct SamplerVoice {
     filter_r: SvfFilter,
     done: bool,
     end: usize,
+    quality: crate::audio_settings::ResamplingQuality,
 }
 
 impl SamplerVoice {
@@ -579,6 +591,7 @@ impl SamplerVoice {
         filter_cutoff: f32,
         hold_samples: usize,
         output_sr: f32,
+        quality: crate::audio_settings::ResamplingQuality,
     ) -> Self {
         let ratio = 2.0f64.powf(((note - 60) as f64 + pitch_offset as f64) / 12.0);
         let speed = ratio * (sample.sample_rate as f64 / output_sr as f64);
@@ -609,6 +622,7 @@ impl SamplerVoice {
             filter_l: SvfFilter::new(),
             filter_r: SvfFilter::new(),
             done: false,
+            quality,
         }
     }
 
@@ -661,8 +675,21 @@ impl SamplerVoice {
             return (0.0, 0.0);
         }
         let frac = (self.pos - idx as f64) as f32;
-        let l = self.sample.left[idx] * (1.0 - frac) + self.sample.left[idx + 1] * frac;
-        let r = self.sample.right[idx] * (1.0 - frac) + self.sample.right[idx + 1] * frac;
+        let (l, r) = match self.quality {
+            crate::audio_settings::ResamplingQuality::Linear => (
+                self.sample.left[idx] * (1.0 - frac) + self.sample.left[idx + 1] * frac,
+                self.sample.right[idx] * (1.0 - frac) + self.sample.right[idx + 1] * frac,
+            ),
+            crate::audio_settings::ResamplingQuality::Cubic => {
+                let len = self.sample.left.len();
+                let i0 = idx.saturating_sub(1);
+                let i3 = (idx + 2).min(len - 1);
+                (
+                    catmull_rom(self.sample.left[i0], self.sample.left[idx], self.sample.left[idx + 1], self.sample.left[i3], frac),
+                    catmull_rom(self.sample.right[i0], self.sample.right[idx], self.sample.right[idx + 1], self.sample.right[i3], frac),
+                )
+            }
+        };
         self.pos += self.speed;
 
         if self.hold_samples > 0 && self.samples_held >= self.hold_samples {
@@ -753,6 +780,15 @@ impl DelayDsp {
         }
     }
 
+    /// Vacía el búfer en el sitio (sin reservar memoria nueva): válido en el hilo de audio.
+    pub fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.write_idx = 0;
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
+    }
+
     pub fn process(&mut self, l: f32, r: f32, fx: &MixerEffect, sr: f32) -> (f32, f32) {
         let delay_s = 0.04 + fx.p1.clamp(0.0, 1.0) * 0.78;
         let delay_samples = ((delay_s * sr) as usize).clamp(1, self.buf_l.len() - 1);
@@ -805,6 +841,12 @@ impl CombFilter {
         self.idx = (self.idx + 1) % self.buf.len();
         out
     }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.idx = 0;
+        self.damp_store = 0.0;
+    }
 }
 
 struct AllpassFilter {
@@ -827,6 +869,11 @@ impl AllpassFilter {
         self.buf[self.idx] = input + buf_out * 0.5;
         self.idx = (self.idx + 1) % self.buf.len();
         out
+    }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.idx = 0;
     }
 }
 
@@ -885,6 +932,16 @@ impl ReverbDsp {
 
         let mix = fx.mix.clamp(0.0, 1.0);
         (l * (1.0 - mix) + wet1 * mix, r * (1.0 - mix) + wet2 * mix)
+    }
+
+    /// Vacía todas las colas en el sitio (sin reservar memoria nueva): válido en el hilo de audio.
+    pub fn reset(&mut self) {
+        for c in self.combs_l.iter_mut().chain(self.combs_r.iter_mut()) {
+            c.reset();
+        }
+        for a in self.allpass_l.iter_mut().chain(self.allpass_r.iter_mut()) {
+            a.reset();
+        }
     }
 }
 
@@ -1038,6 +1095,31 @@ impl EffectDspInstance {
                 | (Self::SoftClipper, EffectType::SoftClipper)
                 | (Self::Clap, EffectType::Clap)
         )
+    }
+
+    /// Reinicia búferes, envolventes y fases a como estaban recién creado, sin reservar memoria
+    /// nueva (vale llamarlo desde el hilo de audio). Los plugins CLAP no tienen nada que hacer
+    /// aquí: su estado real vive en `AudioCore::plugins` y se reinicia aparte.
+    pub fn reset(&mut self) {
+        match self {
+            Self::Eq3(eq) => *eq = Eq3Dsp::new(),
+            Self::Delay(d) => d.reset(),
+            Self::Reverb(r) => r.reset(),
+            Self::Overdrive { lp_l, lp_r } => {
+                *lp_l = 0.0;
+                *lp_r = 0.0;
+            }
+            Self::Filter { l, r } => {
+                *l = SvfFilter::new();
+                *r = SvfFilter::new();
+            }
+            Self::Compressor(c) => *c = CompressorDsp::new(),
+            Self::ParamEq(eq) => **eq = Default::default(),
+            Self::ModDelay(_, d) => d.reset(),
+            Self::Phaser(p) => **p = Default::default(),
+            Self::Limiter(l) => *l = Default::default(),
+            Self::SoftClipper | Self::Clap => {}
+        }
     }
 
     pub fn process(&mut self, l: f32, r: f32, fx: &MixerEffect, sr: f32) -> (f32, f32) {

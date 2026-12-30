@@ -259,6 +259,7 @@ const CMD_RELEASE_LIVE: u8 = 2;
 const CMD_RELEASE_ALL: u8 = 3;
 const CMD_MIDI: u8 = 4;
 const CMD_NOTE_EXPRESSION: u8 = 5;
+const CMD_RESET: u8 = 6;
 
 /// Mitad de audio: vive en el hilo de audio dentro del `Processor` o del instrumento
 pub struct RemoteAudio {
@@ -281,6 +282,11 @@ impl RemoteAudio {
     }
 
     /// Un bloque de efecto de ida y vuelta. `false` si el hijo murió o se pasó del plazo (ya no se volverá a usar).
+    /// Los efectos no tocan notas, pero sí pueden tener alguna orden pendiente (p. ej. `reset()`),
+    /// así que hay que drenar `self.cmds` igual que hace `render()` para los instrumentos, o si
+    /// no nunca llegarían al otro lado. A diferencia de `render()`, aquí no se puede mandar un
+    /// marco solo-de-órdenes sin audio real (cada marco lleva un bloque de entrada que hay que
+    /// procesar sí o sí): con como mucho un `reset()` a la vez nunca hace falta más de un envío.
     pub fn run(
         &mut self,
         params: &[PluginParam],
@@ -288,7 +294,8 @@ impl RemoteAudio {
         input: &[[f32; BLOCK]; 2],
         output: &mut [[f32; BLOCK]; 2],
     ) -> bool {
-        self.exchange(params, transport, Some(input), BLOCK as u32, 0, output).is_some()
+        let n = self.cmds.len().min(MAX_CMDS);
+        self.exchange(params, transport, Some(input), BLOCK as u32, n, output).is_some()
     }
 
     /// Un bloque de instrumento (`frames` ≤ 64) con las órdenes acumuladas. `false` si el hijo ya no está.
@@ -331,6 +338,10 @@ impl RemoteAudio {
     }
     pub fn note_expression(&mut self, key: u8, kind: u8, value: f32) {
         self.push_cmd(CMD_NOTE_EXPRESSION, [key, kind, 0], value, 0);
+    }
+    /// Reinicia el estado interno del plugin («Reiniciar plugins en transporte»)
+    pub fn reset(&mut self) {
+        self.push_cmd(CMD_RESET, [0; 3], 0.0, 0);
     }
     /// Notas que el plugin tiene sonando según su última respuesta (más las recién enviadas)
     pub fn held_notes(&self) -> usize {
@@ -769,6 +780,9 @@ impl Engine {
                 if let Some(t) = frame.transport {
                     processor.set_transport(t);
                 }
+                if frame.cmds.iter().any(|c| c.0 == CMD_RESET) {
+                    processor.reset();
+                }
                 match processor.run_block(fx, &frame.input) {
                     Some(o) => out = o,
                     None => ok = false,
@@ -777,6 +791,9 @@ impl Engine {
             Self::VstEffect(effect, plugin) => {
                 if let Some(t) = frame.transport {
                     effect.set_transport(t);
+                }
+                if frame.cmds.iter().any(|c| c.0 == CMD_RESET) {
+                    effect.reset();
                 }
                 ok = effect.run(Some(plugin), &frame.input, &mut out);
             }
@@ -791,6 +808,7 @@ impl Engine {
                         CMD_RELEASE_ALL => instrument.release_all(),
                         CMD_MIDI => instrument.midi(data),
                         CMD_NOTE_EXPRESSION => instrument.note_expression(data[0], data[1], velocity as f64),
+                        CMD_RESET => instrument.reset(),
                         _ => {}
                     }
                 }
@@ -809,6 +827,7 @@ impl Engine {
                         CMD_RELEASE_LIVE => instrument.release_live(data[0]),
                         CMD_RELEASE_ALL => instrument.release_all(),
                         CMD_MIDI => instrument.midi(data),
+                        CMD_RESET => instrument.reset(),
                         _ => {}
                     }
                 }

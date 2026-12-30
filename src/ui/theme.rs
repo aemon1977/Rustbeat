@@ -216,6 +216,223 @@ pub fn fl_led_button(ui: &mut Ui, active: &mut bool, color: Color32, tooltip: &s
     resp.on_hover_text(tooltip)
 }
 
+// --- Réplica de los controles del diálogo "Settings - Audio devices / mixer" de FL Studio ---
+// Mismo esqueleto visual (pestañas, tarjetas con cabecera en bandera, combos en píldora con
+// flecha "▸", radios circulares), con los colores propios de Rustbeat en vez de los de FL.
+
+/// Fila de pestañas tipo FL: cada una es un botón relleno a todo lo alto, la activa resaltada.
+/// `tabs` son (etiqueta, habilitada): las deshabilitadas se atenúan y muestran `why_disabled`
+/// como tooltip en vez de fingir que funcionan. `active` es el índice de la activa.
+pub fn fl_tab_row(
+    ui: &mut Ui,
+    tabs: &[(&str, bool)],
+    active: usize,
+    why_disabled: &str,
+) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (i, (name, enabled)) in tabs.iter().enumerate() {
+            let is_active = i == active;
+            let (bg, fg) = if is_active {
+                (Color32::from_rgb(70, 86, 100), FL_ORANGE)
+            } else if *enabled {
+                (Color32::from_rgb(40, 48, 55), TEXT_DIM)
+            } else {
+                (
+                    Color32::from_rgb(34, 40, 45),
+                    Color32::from_rgba_unmultiplied(170, 182, 190, 110),
+                )
+            };
+            let galley = ui.painter().layout_no_wrap(
+                (*name).to_string(),
+                egui::FontId::proportional(13.0),
+                fg,
+            );
+            let size = Vec2::new(galley.size().x + 22.0, 26.0);
+            let sense = if *enabled { Sense::click() } else { Sense::hover() };
+            let (rect, resp) = ui.allocate_exact_size(size, sense);
+            if ui.is_rect_visible(rect) {
+                let p = ui.painter();
+                let radius = CornerRadius {
+                    nw: 4,
+                    ne: 4,
+                    sw: 0,
+                    se: 0,
+                };
+                p.rect_filled(rect, radius, bg);
+                if is_active {
+                    p.rect_filled(
+                        Rect::from_min_size(rect.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(rect.width(), 2.0)),
+                        0,
+                        FL_ORANGE,
+                    );
+                }
+                p.galley(rect.center() - galley.size() * 0.5, galley, fg);
+            }
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+            if !enabled {
+                resp.on_hover_text(why_disabled);
+            }
+        }
+    });
+    clicked
+}
+
+/// Ancho de contenido fijo del diálogo de audio: todas las tarjetas lo comparten para que la
+/// cabecera llegue de borde a borde. Un valor fijo (en vez de `ui.available_width()`) evita el
+/// bucle de realimentación con el que una ventana de tamaño automático crece sin parar: en el
+/// primer fotograma, "disponible" puede venir desmedido, y si una tarjeta lo adopta como su
+/// ancho, la ventana lo recuerda y el siguiente fotograma parte de ahí, cada vez más grande.
+const CARD_WIDTH: f32 = 620.0;
+
+/// Tarjeta de sección tipo FL: una "bandera" con el título seguida de un panel con el contenido.
+pub fn fl_section_card(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(58, 68, 78))
+        .stroke(Stroke::new(1.0_f32, BORDER_DARK))
+        .corner_radius(CornerRadius::same(4))
+        .show(ui, |ui| {
+            ui.set_width(CARD_WIDTH);
+            let galley = ui.painter().layout_no_wrap(
+                title.to_string(),
+                egui::FontId::proportional(13.0),
+                TEXT_MAIN,
+            );
+            let header_size = Vec2::new(galley.size().x + 20.0, 24.0);
+            let (rect, _) = ui.allocate_exact_size(header_size, Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let p = ui.painter();
+                p.rect_filled(
+                    rect,
+                    CornerRadius {
+                        nw: 3,
+                        ne: 0,
+                        sw: 0,
+                        se: 3,
+                    },
+                    Color32::from_rgb(46, 54, 62),
+                );
+                p.galley(rect.left_center() - Vec2::new(-10.0, galley.size().y * 0.5), galley, TEXT_MAIN);
+            }
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 0,
+                    bottom: 12,
+                })
+                .show(ui, content);
+        });
+}
+
+/// Combo en píldora oscura con una flecha "▸" (en vez de la "⏷" normal de egui), ancho fijo.
+pub fn fl_pill_combo(id_salt: impl std::hash::Hash, selected_text: &str, width: f32) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .width(width)
+        .icon(|ui, rect, visuals, _open| {
+            let p = ui.painter();
+            let c = rect.center();
+            let r = rect.height() * 0.22;
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - r * 0.4, c.y - r),
+                    Pos2::new(c.x - r * 0.4, c.y + r),
+                    Pos2::new(c.x + r * 0.8, c.y),
+                ],
+                visuals.fg_stroke.color,
+                Stroke::NONE,
+            ));
+        })
+}
+
+/// Radio circular tipo FL: hueco si está apagado, relleno del color dado si está encendido.
+/// Respeta `ui.add_enabled_ui(false, ...)`: atenúa el color y no reacciona al clic.
+pub fn fl_radio_dot(ui: &mut Ui, checked: &mut bool, color: Color32) -> Response {
+    let enabled = ui.is_enabled();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(15.0), sense);
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let c = rect.center();
+        let r = rect.height() * 0.42;
+        let dim = |col: Color32| -> Color32 {
+            if enabled {
+                col
+            } else {
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90)
+            }
+        };
+        p.circle_filled(c, r, dim(Color32::from_rgb(26, 32, 38)));
+        p.circle_stroke(c, r, Stroke::new(1.3_f32, dim(BORDER_LIGHT)));
+        if *checked {
+            p.circle_filled(c, r * 0.6, dim(color));
+        }
+    }
+    resp
+}
+
+/// Fila "radio + etiqueta" (el orden normal de FL para elementos alineados a la izquierda).
+pub fn fl_radio_row(ui: &mut Ui, checked: &mut bool, label: &str, color: Color32) -> Response {
+    ui.horizontal(|ui| {
+        let r = fl_radio_dot(ui, checked, color);
+        ui.label(label);
+        r
+    })
+    .inner
+}
+
+/// Fila "etiqueta + radio" (el orden que usa FL para los elementos alineados a la derecha).
+pub fn fl_label_radio_row(ui: &mut Ui, label: &str, checked: &mut bool, color: Color32) -> Response {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        fl_radio_dot(ui, checked, color)
+    })
+    .inner
+}
+
+/// Slider horizontal fino con pomo redondo, como el "Offset" de FL (sin la caja de valor numérico).
+pub fn fl_offset_slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> Response {
+    let width = 110.0;
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click_and_drag());
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(1e-6);
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            *value = min + t * span;
+            resp.mark_changed();
+        }
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let line_y = rect.center().y;
+        p.line_segment(
+            [Pos2::new(rect.left(), line_y), Pos2::new(rect.right(), line_y)],
+            Stroke::new(1.5_f32, BORDER_LIGHT),
+        );
+        let t = ((*value - min) / span).clamp(0.0, 1.0);
+        let knob_x = rect.left() + t * rect.width();
+        let knob = Pos2::new(knob_x, line_y);
+        p.circle_filled(knob, 6.0, Color32::from_rgb(26, 32, 38));
+        p.circle_stroke(knob, 6.0, Stroke::new(1.2_f32, BORDER_LIGHT));
+        p.line_segment(
+            [knob - Vec2::new(0.0, 7.0), knob + Vec2::new(0.0, 2.0)],
+            Stroke::new(1.5_f32, FL_RED),
+        );
+    }
+    resp
+}
+
 pub fn fl_vertical_fader(
     ui: &mut Ui,
     value: &mut f32,
