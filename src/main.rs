@@ -1,3 +1,7 @@
+//! Rustbeat — estación de trabajo de audio digital.
+//! Copyright (c) 2026 Enrique Lozano. Licencia MIT (ver LICENSE): reutilizar, modificar y
+//! redistribuir está permitido, pero conservando este aviso de autoría — no quitarlo ni
+//! apropiarse del código como propio.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod audio;
@@ -940,9 +944,9 @@ impl FlRustStudioApp {
                     ui.label("Estación de trabajo de audio digital");
                     ui.add_space(10.0);
                     ui.label("Creado por");
-                    ui.label(egui::RichText::new("Enrique Lozano").strong().size(16.0));
+                    ui.label(egui::RichText::new(env!("CARGO_PKG_AUTHORS")).strong().size(16.0));
                     ui.add_space(6.0);
-                    ui.label("© 2026 Enrique Lozano · Licencia MIT");
+                    ui.label(format!("© 2026 {} · Licencia MIT", env!("CARGO_PKG_AUTHORS")));
                     ui.add_space(6.0);
                 });
             });
@@ -2185,6 +2189,14 @@ fn supervise() {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!(
+            "Rustbeat {} — © 2026 {}, licencia MIT",
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_AUTHORS")
+        );
+        std::process::exit(0);
+    }
     if std::env::args().nth(1).as_deref() == Some("--plugin-host") {
         remote::host_main();
     }
