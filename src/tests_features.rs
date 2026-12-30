@@ -3413,13 +3413,20 @@ fn multithread_mixer_isolated_effects_match_serial_and_reach_the_pool() {
     p.mixer_tracks[1].effects.push(fx1.clone());
     p.mixer_tracks[2].effects.push(fx2.clone());
 
+    // `_control` tiene que vivir hasta después del render: al soltarlo se cierra el socket de
+    // control y el proceso del plugin sale solo en milisegundos (ver `host_run`'s `Wait::Closed`),
+    // así que si se suelta al final de cada vuelta del for (en vez de guardarse aquí) el plugin ya
+    // está muerto antes de renderizar nada y la comparación serie/pool pasaría igual sin haber
+    // tocado nunca un proceso aislado de verdad.
     let run = |pool: bool| {
         let mut core = AudioCore::new(44100.0, p.clone());
+        let mut controls = Vec::new();
         for fx in [&fx1, &fx2] {
             let plugin = fx.plugin.clone().unwrap();
-            let (_control, audio, latency) = crate::remote::spawn_effect(&plugin, 44100.0).unwrap();
+            let (control, audio, latency) = crate::remote::spawn_effect(&plugin, 44100.0).unwrap();
             let processor = crate::clap_host::Processor::remote(&plugin.id, audio, latency);
             core.handle_command(AudioCommand::AddPlugin(fx.id, Box::new(processor)));
+            controls.push(control);
         }
         core.multithread_mixer = pool;
         if pool {
@@ -3428,7 +3435,18 @@ fn multithread_mixer_isolated_effects_match_serial_and_reach_the_pool() {
         core.handle_command(AudioCommand::Play);
         let out = render(&mut core, 44100 * 2);
         let dispatches = core.pool_dispatch_count.load(std::sync::atomic::Ordering::Relaxed);
+        drop(controls);
         (out, dispatches)
+    };
+    let dry = {
+        let mut core = AudioCore::new(44100.0, {
+            let mut p = p.clone();
+            p.mixer_tracks[1].effects.clear();
+            p.mixer_tracks[2].effects.clear();
+            p
+        });
+        core.handle_command(AudioCommand::Play);
+        render(&mut core, 44100 * 2)
     };
     let (serial, serial_dispatches) = run(false);
     let (parallel, parallel_dispatches) = run(true);
@@ -3437,6 +3455,8 @@ fn multithread_mixer_isolated_effects_match_serial_and_reach_the_pool() {
     assert!(parallel_dispatches > 0, "la prueba tiene que llegar de verdad al pool");
     let worst = serial.iter().zip(&parallel).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-5, "diferencia entre serie y pool: {worst}");
+    let vs_dry = serial.iter().zip(&dry).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(vs_dry > 1e-3, "la reverberación aislada no se nota: ¿de verdad se está procesando?");
 }
 
 /// Si uno de los dos efectos aislados de la tanda muere a mitad de render, el audio sigue siendo
