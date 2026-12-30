@@ -1,3 +1,4 @@
+use crate::audio_settings::ResamplingQuality;
 use crate::dsp::{DrumVoice, EffectDspInstance, MetronomeVoice, SamplerVoice, SynthVoice};
 use crate::fm::FmVoice;
 use crate::model::{
@@ -9,7 +10,30 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+
+/// Envoltorio para compartir un puntero entre hilos: `*mut T` no es `Sync` por defecto, pero aquí
+/// es seguro siempre que cada valor de `i` se entregue a un único hilo una sola vez mientras el
+/// puntero esté vivo (lo garantiza quien construye el `SyncPtr`, no el tipo en sí).
+struct SyncPtr<T>(*mut T);
+// A mano en vez de `#[derive(Clone, Copy)]`: el derive añadiría `T: Copy`, que un `*mut T`
+// no necesita (copiar un puntero no copia lo que señala).
+impl<T> Clone for SyncPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncPtr<T> {}
+unsafe impl<T: Send> Sync for SyncPtr<T> {}
+unsafe impl<T: Send> Send for SyncPtr<T> {}
+impl<T> SyncPtr<T> {
+    // Un método en vez de leer el campo `.0` directamente: así la captura precisa de la clausura
+    // (edición 2021) agarra todo `SyncPtr` (que sí es `Sync`) en vez de desenvolverlo hasta el
+    // `*mut T` de dentro (que no lo es).
+    unsafe fn get(&self, i: usize) -> *mut T {
+        unsafe { self.0.add(i) }
+    }
+}
 
 pub enum AudioCommand {
     /// Instrumento CLAP para el canal indicado
@@ -54,6 +78,8 @@ pub enum AudioCommand {
     SetMonitor(Option<Box<crate::monitor::MonitorReader>>),
     /// Oír la entrada en las inserciones armadas para grabar (o en la seleccionada si no hay ninguna)
     MonitorAll(bool),
+    /// Ajustes de la pestaña MIDI que afectan al motor, aplicados en caliente al guardar.
+    SetMidiBehavior(crate::audio_settings::LiveMidiBehavior),
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +124,10 @@ pub struct AudioTelemetry {
     pub xruns: AtomicU32,
     pub stream_errors: AtomicU32,
     pub buffer_frames: AtomicU32,
+    /// Retardo (en frames de entrada) que de verdad guarda la cola del monitor; 0 si no hay monitor activo
+    pub monitor_queue_frames: AtomicU32,
+    /// Frames perdidos por desbordamiento del canal del monitor (cola llena) desde que arrancó el motor
+    pub monitor_lost_frames: AtomicU32,
     /// Canales de salida del dispositivo abierto (0 = aún no se sabe)
     pub device_channels: AtomicU32,
     pub compensation_frames: AtomicU32,
@@ -111,6 +141,75 @@ pub struct AudioTelemetry {
     pub analyzer: Mutex<Vec<f32>>,
     /// Cambios de expresión por nota (MPE) mientras suena el transporte: (nota, EXPR_*, valor, paso)
     pub expression: Mutex<Vec<(i32, u8, f32, f32)>>,
+    /// Resultado real de pedirle al sistema operativo la prioridad del hilo de audio: ver las
+    /// constantes `PRIORITY_*`. Empieza en `PRIORITY_NORMAL` y lo fija el propio hilo en su primer
+    /// callback (no se puede saber antes de que el hilo exista de verdad).
+    pub priority_status: AtomicU8,
+    /// «Safe overloads» está cediendo la prioridad ahora mismo porque el callback iba muy justo
+    /// de tiempo varias veces seguidas (ver `output_stream`).
+    pub safe_overload_active: AtomicBool,
+}
+
+/// No se pidió ninguna prioridad especial (nivel 0): comportamiento de siempre.
+pub const PRIORITY_NORMAL: u8 = 0;
+/// El sistema operativo concedió tiempo real (`SCHED_FIFO`/`SetThreadPriority` alto).
+pub const PRIORITY_REALTIME: u8 = 1;
+/// Tiempo real denegado; se consiguió al menos bajar el "nice" (más CPU, sin tiempo real).
+pub const PRIORITY_NICE_ONLY: u8 = 2;
+/// El sistema operativo denegó tanto el tiempo real como el ajuste de "nice": no se consiguió nada.
+pub const PRIORITY_DENIED: u8 = 3;
+
+/// Aplica la prioridad pedida (0 normal, 1 alta, 2 máxima) al hilo que la llama, y devuelve lo que
+/// de verdad se consiguió: nunca se finge un éxito que el sistema operativo no concedió. Se debe
+/// llamar una sola vez, desde dentro del propio hilo de audio (el callback de cpal se ejecuta en
+/// un hilo que gestiona la librería, no uno que podamos nombrar desde fuera).
+#[cfg(unix)]
+fn apply_audio_thread_priority(level: u8) -> u8 {
+    if level == 0 {
+        // «Overloads seguros» cediendo: hay que devolver de verdad el hilo a SCHED_OTHER/nice 0,
+        // si no, como pedir tiempo real pudo haber subido ambos, se quedaría con la prioridad alta
+        // de antes y el aviso de "cediendo prioridad" en el diálogo sería mentira.
+        unsafe {
+            let param: libc::sched_param = std::mem::zeroed();
+            let _ = libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param);
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+        }
+        return PRIORITY_NORMAL;
+    }
+    unsafe {
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = if level >= 2 { 20 } else { 10 };
+        if libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) == 0 {
+            return PRIORITY_REALTIME;
+        }
+        let nice = if level >= 2 { -19 } else { -10 };
+        if libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0 {
+            return PRIORITY_NICE_ONLY;
+        }
+    }
+    PRIORITY_DENIED
+}
+
+/// Sin hardware Windows a mano para probarlo de verdad: usa `SetThreadPriority` directamente por
+/// FFI (sin añadir una dependencia nueva solo para esto) porque no hay ninguna API equivalente al
+/// SCHED_FIFO de POSIX en Windows, es su propia manera de pedir prioridad alta a un hilo.
+#[cfg(windows)]
+fn apply_audio_thread_priority(level: u8) -> u8 {
+    const THREAD_PRIORITY_NORMAL: i32 = 0;
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    if level == 0 {
+        // Igual que en Unix: al ceder hay que devolver de verdad el hilo a la prioridad normal.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+        return PRIORITY_NORMAL;
+    }
+    let want = if level >= 2 { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST };
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), want) != 0 };
+    if ok { PRIORITY_REALTIME } else { PRIORITY_DENIED }
 }
 
 impl AudioTelemetry {
@@ -124,6 +223,8 @@ impl AudioTelemetry {
             xruns: AtomicU32::new(0),
             stream_errors: AtomicU32::new(0),
             buffer_frames: AtomicU32::new(0),
+            monitor_queue_frames: AtomicU32::new(0),
+            monitor_lost_frames: AtomicU32::new(0),
             device_channels: AtomicU32::new(0),
             compensation_frames: AtomicU32::new(0),
             compensation_limited: AtomicBool::new(false),
@@ -134,6 +235,8 @@ impl AudioTelemetry {
             analyzer_track: AtomicU32::new(0),
             analyzer: Mutex::new(vec![0.0; crate::eq::SPECTRUM_SIZE]),
             expression: Mutex::new(Vec::new()),
+            priority_status: AtomicU8::new(PRIORITY_NORMAL),
+            safe_overload_active: AtomicBool::new(false),
         }
     }
 
@@ -168,6 +271,32 @@ pub const DIRECT_PAIRS: usize = 8;
 struct LiveMidiRoute {
     channel_id: String,
     plugin_key: u8,
+    /// Nota que realmente suena (igual a la tecla física salvo en "Omni Preview", donde siempre
+    /// es Do4/60 sin importar qué tecla disparó el canal): hace falta guardarla para poder soltar
+    /// la voz correcta, ya que la clave del mapa (`channel`, tecla física) puede no coincidir.
+    sounding_note: i32,
+}
+
+/// Ver el campo `track_scratch` de `AudioCore`. `peak` y `active` se acumulan en la fase B (una
+/// pista por hilo, si no se tocara nunca `peaks_l`/`peaks_r` directamente ahí: eso sí se pisaría
+/// entre pistas) y se vuelcan a `peaks_l`/`peaks_r` y a `direct_used` en una pasada final en serie.
+#[derive(Clone, Copy)]
+struct TrackScratch {
+    input: [[f32; 2]; 64],
+    main: [[f32; 2]; 64],
+    peak: [f32; 2],
+    active: bool,
+}
+
+impl Default for TrackScratch {
+    fn default() -> Self {
+        Self {
+            input: [[0.0; 2]; 64],
+            main: [[0.0; 2]; 64],
+            peak: [0.0; 2],
+            active: false,
+        }
+    }
 }
 
 pub struct AudioCore {
@@ -205,6 +334,14 @@ pub struct AudioCore {
     midi_routes: std::collections::HashMap<(u8, i32), LiveMidiRoute>,
     midi_deferred: std::collections::HashSet<(u8, i32)>,
     midi_sustain: [bool; 16],
+    /// Ajustes en caliente de la pestaña MIDI que afectan a cómo se interpretan notas/CC aquí.
+    midi_behavior: crate::audio_settings::LiveMidiBehavior,
+    /// Objetivos de automatización que ya "engancharon" el pickup, con el último valor que se les
+    /// escribió (ver `midi_control::apply_binding_with_pickup`, que se rearma solo si ese valor ya
+    /// no coincide con el leído): copia independiente de la de `main.rs`, porque el motor de audio
+    /// aplica CC/NRPN directamente desde el MIDI crudo, sin pasar por `AudioCommand::SyncProject`
+    /// (si no, mover un fader fuera de grabación no sonaría hasta el siguiente sync).
+    pickup_caught_up: Vec<(crate::model::AutoTarget, f32)>,
     /// Pitch bend por canal MIDI: normalizado (-1..1) y en semitonos (normalizado × rango RPN 0)
     midi_bend: [f32; 16],
     /// Bend por nota pendiente de pasar a la interfaz (nota, semitonos, paso del cabezal)
@@ -244,11 +381,80 @@ pub struct AudioCore {
     analyzer_ring: Vec<f32>,
     analyzer_pos: usize,
     duck_env: [f32; MIXER_TRACKS],
+    /// Por pista del Mezclador, en el trozo actual: `input` es lo que entra (generadores propios +
+    /// lo que "tira" de sus envíos entrantes, antes de EQ/efectos/pan/volumen) y `main` es lo que
+    /// sale ya procesada, lista para que una pasada final la sume al Maestro o a su salida directa.
+    /// Cada pista solo escribe su propio `TrackScratch`, nunca el de otra: es lo que permite,
+    /// más adelante, repartir pistas entre hilos sin que se pisen entre sí.
+    track_scratch: Vec<TrackScratch>,
+    /// Copia de `duck_env` en cada muestra del trozo actual: el sidechain lee el valor de la
+    /// muestra que le toca, no el último que quedó tras procesar todas las pistas.
+    duck_snapshot: Vec<[f32; MIXER_TRACKS]>,
     pub(crate) peaks_l: [f32; MIXER_TRACKS],
     peaks_r: [f32; MIXER_TRACKS],
     scope_buf: Vec<f32>,
     scope_idx: usize,
     idle_silent_samples: usize,
+    /// Calidad de interpolación al reproducir una muestra transpuesta (Sampler/Audio Clip).
+    /// Por defecto lineal: igual que el comportamiento de siempre, antes de poder elegirse.
+    pub resampling_quality: ResamplingQuality,
+    /// Si es `false`, nunca salta el procesado del motor entero aunque lleve rato en silencio
+    /// (algunos plugins necesitan que se les siga llamando aunque no suenen). Por defecto `true`:
+    /// el comportamiento de siempre, antes de poder desactivarse.
+    pub smart_disable: bool,
+    /// Pista del Mezclador por la que sale la preescucha (0 = Maestro, de siempre).
+    pub preview_track: usize,
+    /// Pista del Mezclador por la que sale el clic del metrónomo (0 = Maestro, de siempre).
+    pub metronome_track: usize,
+    /// Al arrancar el transporte desde parado, reinicia envolventes, LFOs, filtros y voces de
+    /// todos los plugins e instrumentos con estado (equivalente a «Reset plugins on transport» de
+    /// FL). Desactivado por defecto: así se ha comportado siempre Rustbeat, esto solo lo hace activable.
+    pub reset_plugins_on_transport: bool,
+    /// Al arrancar el transporte o saltar a mitad de una nota que ya estaba sonando, la dispara
+    /// igualmente con la duración que le queda, en vez de perdérsela entera. Desactivado por
+    /// defecto: así se ha comportado siempre Rustbeat, esto solo lo hace activable.
+    pub play_truncated_notes_on_transport: bool,
+    /// Pide el bloque a los plugins aislados (CLAP/VST3 en proceso aparte) en paralelo con
+    /// `generator_pool` en vez de uno detrás de otro. Por defecto `false`: así se ha comportado
+    /// siempre Rustbeat, esto solo lo hace activable.
+    pub multithread_generators: bool,
+    /// Reparte entre hilos las pistas del Mezclador de una misma tanda (`routing.levels`) que
+    /// tengan al menos un plugin aislado (en otro proceso) y en las que todos sus plugins activos
+    /// lo sean: esas llamadas se bloquean esperando su propio socket, así que varias a la vez de
+    /// verdad solapan esa espera. Los efectos nativos de la misma pista no lo impiden (no hay
+    /// nada que esperar ahí). Una pista sin ningún plugin aislado, o que comparta la misma
+    /// instancia de plugin con otra de la tanda, se queda en el hilo de audio, igual que toda la
+    /// tanda si no llega a haber al menos dos pistas así. Por defecto `false`: así se ha
+    /// comportado siempre Rustbeat, esto solo lo hace activable.
+    pub multithread_mixer: bool,
+    /// `None` fuera del motor de audio real (p. ej. en tests que construyen `AudioCore` a mano):
+    /// sin él, `render_instruments` simplemente no reparte nada y procesa en serie. `pub(crate)`
+    /// para que los tests puedan activarlo sin pasar por `output_stream`. La reparten tanto
+    /// `multithread_generators` como `multithread_mixer`: no hace falta un pool por cada uno.
+    pub(crate) generator_pool: Option<crate::parallel::WorkerPool>,
+    /// Puntero a cada plugin de efecto en uso (`self.plugins`), para no tener que repartir un
+    /// `&mut HashMap` entre hilos. Se vacía y se rellena de nuevo en cada trozo de 64 muestras
+    /// (`Vec`/`HashMap::clear` conserva la reserva, así que no hay asignación en el hilo de audio
+    /// salvo la primera vez que crece).
+    plugin_ptrs: std::collections::HashMap<u64, SyncPtr<crate::clap_host::Processor>>,
+    /// Scratch reutilizable de `render_block`, para repartir una tanda (`routing.levels`) entre
+    /// las pistas que de verdad se pueden mandar al pool y las que se quedan en el hilo de audio,
+    /// sin reservar un `Vec` nuevo en cada tanda de cada trozo.
+    pooled_scratch: Vec<usize>,
+    local_scratch: Vec<usize>,
+    /// Ids de plugin ya vistos en la tanda actual: si el mismo id aparece en dos pistas de la
+    /// misma tanda (no debería, cada efecto tiene el suyo, pero un proyecto corrupto podría
+    /// lograrlo), las dos se mandan al hilo de audio en vez de arriesgarse a que dos hilos usen el
+    /// mismo `Processor` a la vez.
+    level_plugin_ids: Vec<u64>,
+    /// Solo para pruebas: manda al pool toda pista con al menos dos en su tanda, tenga o no un
+    /// plugin aislado, para poder probar el mecanismo de reparto en sí con efectos nativos
+    /// (deterministas, sin depender de un plugin de verdad). `pub(crate)` como `generator_pool`.
+    pub(crate) force_pool_all: bool,
+    /// Solo para pruebas: cuántas veces se ha llegado a llamar de verdad a `WorkerPool::for_each`
+    /// para el Mezclador en esta sesión, para comprobar que una prueba de verdad llega al pool en
+    /// vez de quedarse siempre en la parte en serie.
+    pub(crate) pool_dispatch_count: std::sync::atomic::AtomicUsize,
 }
 
 impl AudioCore {
@@ -284,6 +490,8 @@ impl AudioCore {
             midi_routes: Default::default(),
             midi_deferred: Default::default(),
             midi_sustain: [false; 16],
+            midi_behavior: Default::default(),
+            pickup_caught_up: Vec::new(),
             midi_bend: [0.0; 16],
             pending_expression: Vec::new(),
             bend_players: Vec::new(),
@@ -312,11 +520,28 @@ impl AudioCore {
             analyzer_ring: vec![0.0; crate::eq::SPECTRUM_SIZE],
             analyzer_pos: 0,
             duck_env: [0.0; MIXER_TRACKS],
+            track_scratch: vec![TrackScratch::default(); MIXER_TRACKS],
+            duck_snapshot: vec![[0.0; MIXER_TRACKS]; 64],
             peaks_l: [0.0; MIXER_TRACKS],
             peaks_r: [0.0; MIXER_TRACKS],
             scope_buf: vec![0.0; 128],
             scope_idx: 0,
             idle_silent_samples: 0,
+            resampling_quality: ResamplingQuality::default(),
+            smart_disable: true,
+            preview_track: 0,
+            metronome_track: 0,
+            reset_plugins_on_transport: false,
+            play_truncated_notes_on_transport: false,
+            multithread_generators: false,
+            multithread_mixer: false,
+            generator_pool: None,
+            plugin_ptrs: std::collections::HashMap::new(),
+            pooled_scratch: Vec::new(),
+            local_scratch: Vec::new(),
+            level_plugin_ids: Vec::new(),
+            force_pool_all: false,
+            pool_dispatch_count: std::sync::atomic::AtomicUsize::new(0),
         };
         core.sync_mixer_fx();
         core.tempo_map = build_tempo_map(&core.project);
@@ -461,6 +686,7 @@ impl AudioCore {
                         samp.filter_cutoff,
                         hold_samples,
                         self.sample_rate,
+                        self.resampling_quality,
                     ));
                     self.sampler_voices.last_mut().unwrap().channel_id = Some(ch.id.clone());
                     self.sampler_voices.last_mut().unwrap().note_id = note_id;
@@ -487,6 +713,27 @@ impl AudioCore {
         }
     }
 
+    /// «Reset plugins on transport»: reinicia todos los plugins con estado (insertos del
+    /// mezclador e instrumentos) al reproducir, parar o saltar a otro punto (lo que el manual de
+    /// FL llama «start/stop, moving the song position marker»). No hace nada si está desactivado
+    /// en los ajustes.
+    fn reset_all_plugins(&mut self) {
+        if !self.reset_plugins_on_transport {
+            return;
+        }
+        for chain in &mut self.mixer_fx {
+            for (_, instance) in chain.iter_mut() {
+                instance.reset();
+            }
+        }
+        for plugin in self.plugins.values_mut() {
+            plugin.reset();
+        }
+        for instrument in self.instruments.values_mut() {
+            instrument.reset();
+        }
+    }
+
     pub fn handle_command(&mut self, cmd: AudioCommand) {
         match cmd {
             AudioCommand::AddInstrument(channel, instrument) => {
@@ -507,6 +754,7 @@ impl AudioCore {
                 if self.count_in <= 0.0 {
                     self.playing = true;
                     self.just_started = true;
+                    self.reset_all_plugins();
                 }
             }
             AudioCommand::ClickWhileRecording(on) => self.click_recording = on,
@@ -514,6 +762,7 @@ impl AudioCore {
                 if !self.playing {
                     self.playing = true;
                     self.just_started = true;
+                    self.reset_all_plugins();
                 }
             }
             AudioCommand::Pause => {
@@ -527,6 +776,7 @@ impl AudioCore {
                 self.playhead_step = 0.0;
                 self.just_started = false;
                 self.release_all();
+                self.reset_all_plugins();
             }
             AudioCommand::Panic => {
                 self.midi_routes.clear();
@@ -543,6 +793,7 @@ impl AudioCore {
             AudioCommand::SeekStep(s) => {
                 self.playhead_step = (s as f64).max(0.0);
                 self.just_started = self.playing;
+                self.reset_all_plugins();
             }
             AudioCommand::SyncProject(proj) => {
                 self.project = *proj;
@@ -628,10 +879,12 @@ impl AudioCore {
                     18000.0,
                     0,
                     self.sample_rate,
+                    self.resampling_quality,
                 ));
             }
             AudioCommand::SetMonitor(reader) => self.monitor = reader,
             AudioCommand::MonitorAll(on) => self.monitor_all = on,
+            AudioCommand::SetMidiBehavior(behavior) => self.midi_behavior = behavior,
             AudioCommand::MarkRecording(token) => self.recording_marker = Some(token),
             AudioCommand::SetRecording(on) => {
                 self.recording_audio = on;
@@ -673,6 +926,7 @@ impl AudioCore {
             return;
         };
         let id = route.channel_id;
+        let note = route.sounding_note;
         for v in &mut self.synth_voices {
             if v.channel_id == id && v.source_note == note && v.note_id.is_none() {
                 v.trigger_release();
@@ -746,6 +1000,91 @@ impl AudioCore {
         }
     }
 
+    /// `channel` es 0-indexado (0..=15); los ajustes de canal MIDI de la pestaña MIDI se guardan
+    /// en 1..=16 (0 = desactivado/Omni), como se le muestran al usuario.
+    fn on_generator_mute_channel(&self, channel: u8) -> bool {
+        self.midi_behavior.generator_mute_channel != 0 && channel + 1 == self.midi_behavior.generator_mute_channel
+    }
+
+    fn on_omni_preview_channel(&self, channel: u8) -> bool {
+        self.midi_behavior.omni_preview_channel != 0 && channel + 1 == self.midi_behavior.omni_preview_channel
+    }
+
+    fn on_marker_channel(&self, channel: u8) -> bool {
+        self.midi_behavior.marker_jump_channel != 0 && channel + 1 == self.midi_behavior.marker_jump_channel
+    }
+
+    /// Dispara la previsualización en vivo de `id` (un canal del Channel Rack). `note` es la tecla
+    /// física recibida (clave de `midi_routes`, para poder soltarla luego); `sounding_note` es el
+    /// tono que realmente debe sonar: igual que `note` en la previsualización normal, pero siempre
+    /// Do4/60 en "Omni Preview" (cada tecla dispara un canal distinto por índice, no un tono
+    /// distinto del mismo canal; ver `handle_midi`).
+    fn preview_note_on(&mut self, channel: u8, note: i32, sounding_note: i32, velocity_byte: u8, id: String) {
+        let ci = channel as usize;
+        self.release_midi_key(channel, note);
+        let velocity = self.midi_behavior.velocity_curve.apply(velocity_byte as f32 / 127.0);
+        self.handle_command(AudioCommand::PreviewChannelNoteOn {
+            channel_id: id.clone(),
+            note: sounding_note,
+            velocity,
+        });
+        let member = self.mpe_role(channel) == MpeRole::Member;
+        let plugin_key = (sounding_note as f32 + self.project.master_pitch)
+            .round()
+            .clamp(0.0, 127.0) as u8;
+        if member {
+            // cada nota MPE lleva su propio bend: no se mueve el resto del instrumento
+            let semitones = self.effective_bend(channel);
+            self.set_note_bend(&id, sounding_note, semitones);
+            if self.playing && semitones != 0.0 && self.pending_expression.len() < 2048 {
+                self.pending_expression.push((
+                    sounding_note,
+                    crate::instrument::EXPR_TUNING,
+                    semitones,
+                    self.playhead_step as f32,
+                ));
+            }
+            if let Some(instrument) = self.instruments.get_mut(&id) {
+                instrument.note_expression(plugin_key, crate::instrument::EXPR_TUNING, semitones);
+            }
+        } else {
+            self.set_live_bend(&id, self.midi_bend[ci]);
+            if let Some(instrument) = self.instruments.get_mut(&id) {
+                let norm = self.bend_norm[ci];
+                let raw = (8192.0 + norm * if norm < 0.0 { 8192.0 } else { 8191.0 }).round() as u16;
+                instrument.midi([0xe0, (raw & 127) as u8, (raw >> 7) as u8]);
+            }
+        }
+        self.midi_routes
+            .insert((channel, note), LiveMidiRoute { channel_id: id, plugin_key, sounding_note });
+    }
+
+    /// Nota del canal de salto de marcador → índice en `project.markers` (en el mismo orden que la
+    /// lista del Playlist), empezando en Do4 (nota MIDI 60). Sin marcador en ese índice, no hace nada.
+    fn jump_to_marker(&mut self, note: i32) {
+        let index = note - 60;
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let Some(&(at, _)) = self.project.markers.get(index) else {
+            return;
+        };
+        self.playhead_step = (at as f64).max(0.0);
+        self.just_started = self.playing;
+        self.reset_all_plugins();
+    }
+
+    /// Nota del canal de "Generator muting" → índice de canal del Channel Rack, empezando en Do4
+    /// (nota MIDI 60), como en FL. Sin canal en ese índice (fuera de rango o Rack vacío), no hace nada.
+    fn toggle_generator_mute(&mut self, note: i32) {
+        let index = note - 60;
+        if let Ok(index) = usize::try_from(index) {
+            if let Some(ch) = self.project.channels.get_mut(index) {
+                ch.muted = !ch.muted;
+            }
+        }
+    }
+
     /// Semitonos que suenan en las notas de un canal: en MPE, el bend del miembro más el del maestro
     fn effective_bend(&self, channel: u8) -> f32 {
         let own = self.midi_bend[channel as usize];
@@ -761,7 +1100,7 @@ impl AudioCore {
         self.midi_routes
             .iter()
             .filter(|((ch, _), _)| *ch == channel)
-            .map(|((_, note), route)| (route.channel_id.clone(), *note, route.plugin_key))
+            .map(|(_, route)| (route.channel_id.clone(), route.sounding_note, route.plugin_key))
             .collect()
     }
 
@@ -830,10 +1169,12 @@ impl AudioCore {
             let channel = message.status & 15;
             if let Some(event) = self.param_decoder.feed(channel, message.data1, message.data2) {
                 if event.nrpn {
-                    self.project.apply_midi_source(
+                    self.project.apply_midi_source_with_pickup(
                         channel,
                         crate::midi_control::MidiSource::Nrpn(event.number),
                         event.fraction(),
+                        self.midi_behavior.pickup,
+                        &mut self.pickup_caught_up,
                     );
                 } else if event.number == 0 {
                     // rango del pitch bend: semitonos + centésimas
@@ -847,7 +1188,13 @@ impl AudioCore {
             let mut matched = false;
             let updates = self.cc_decoder.feed(channel, message.data1, message.data2);
             for (controller, fraction) in updates.into_iter().flatten() {
-                matched |= self.project.apply_midi_cc_fraction(channel, controller, fraction);
+                matched |= self.project.apply_midi_source_with_pickup(
+                    channel,
+                    crate::midi_control::MidiSource::Cc(controller),
+                    fraction,
+                    self.midi_behavior.pickup,
+                    &mut self.pickup_caught_up,
+                );
             }
             if matched {
                 return;
@@ -857,53 +1204,38 @@ impl AudioCore {
         let ci = channel as usize;
         let note = message.data1 as i32;
         match message.status & 0xf0 {
-            0x90 if message.data2 > 0 => {
-                self.release_midi_key(channel, note);
-                let id = self.project.selected_channel_id.clone();
-                self.handle_command(AudioCommand::PreviewChannelNoteOn {
-                    channel_id: id.clone(),
-                    note,
-                    velocity: message.data2 as f32 / 127.0,
-                });
-                let member = self.mpe_role(channel) == MpeRole::Member;
-                let plugin_key = (note as f32 + self.project.master_pitch)
-                    .round()
-                    .clamp(0.0, 127.0) as u8;
-                if member {
-                    // cada nota MPE lleva su propio bend: no se mueve el resto del instrumento
-                    let semitones = self.effective_bend(channel);
-                    self.set_note_bend(&id, note, semitones);
-                    if self.playing && semitones != 0.0 && self.pending_expression.len() < 2048 {
-                        self.pending_expression
-                            .push((note, crate::instrument::EXPR_TUNING, semitones, self.playhead_step as f32));
-                    }
-                    if let Some(instrument) = self.instruments.get_mut(&id) {
-                        instrument.note_expression(plugin_key, crate::instrument::EXPR_TUNING, semitones);
-                    }
-                } else {
-                    self.set_live_bend(&id, self.midi_bend[ci]);
-                    if let Some(instrument) = self.instruments.get_mut(&id) {
-                        let norm = self.bend_norm[ci];
-                        let raw = (8192.0 + norm * if norm < 0.0 { 8192.0 } else { 8191.0 }).round() as u16;
-                        instrument.midi([0xe0, (raw & 127) as u8, (raw >> 7) as u8]);
+            0x90 if message.data2 > 0 && self.on_marker_channel(channel) => {
+                self.jump_to_marker(note);
+            }
+            0x90 if message.data2 > 0 && self.on_generator_mute_channel(channel) => {
+                self.toggle_generator_mute(note);
+            }
+            0x90 if message.data2 > 0 && self.on_omni_preview_channel(channel) => {
+                // "Omni Preview MIDI channel" de FL: en este canal cada tecla dispara el canal del
+                // Channel Rack de su mismo índice (empezando en Do4), no el canal seleccionado.
+                // Pensado para percusión: una nota por pad, en vez de tener que seleccionar primero
+                // el canal que quieres oír.
+                if let Some(index) = usize::try_from(note - 60).ok() {
+                    if let Some(id) = self.project.channels.get(index).map(|c| c.id.clone()) {
+                        self.preview_note_on(channel, note, 60, message.data2, id);
                     }
                 }
-                self.midi_routes.insert(
-                    (channel, note),
-                    LiveMidiRoute {
-                        channel_id: id,
-                        plugin_key,
-                    },
-                );
+            }
+            0x90 if message.data2 > 0 => {
+                let id = self.project.selected_channel_id.clone();
+                self.preview_note_on(channel, note, note, message.data2, id);
             }
             0x80 | 0x90 => {
+                if self.midi_behavior.toggle_on_release && self.on_generator_mute_channel(channel) {
+                    self.toggle_generator_mute(note);
+                }
                 if self.midi_sustain[ci] {
                     self.midi_deferred.insert((channel, note));
                 } else {
                     self.release_midi_key(channel, note);
                 }
             }
-            0xb0 if message.data1 == 64 => {
+            0xb0 if message.data1 == 64 && self.midi_behavior.pedal_controls_note_off => {
                 for zone in self.zone_channels(channel) {
                     self.midi_sustain[zone as usize] = message.data2 >= 64;
                     if message.data2 < 64 {
@@ -1083,6 +1415,15 @@ impl AudioCore {
                                 });
                             }
                         }
+                    } else if include_start && self.play_truncated_notes_on_transport && !note.slide {
+                        // «Reproducir notas truncadas en transporte»: al arrancar o saltar a mitad
+                        // de una nota que ya estaba sonando (su inicio quedó antes de este trozo),
+                        // dispárala igualmente con lo que le queda en vez de perdérsela entera.
+                        let end = s + note.duration_steps.max(0.2) as f64;
+                        if s < slice_start && end > slice_start && s < pattern.length_steps as f64 {
+                            let remaining = (end - slice_start).max(0.05) as f32;
+                            self.trigger_channel_event(ch, note.pitch, note.velocity, note.pan, remaining, Some(note.id));
+                        }
                     }
                 }
             } else {
@@ -1205,66 +1546,6 @@ impl AudioCore {
         }
     }
 
-    /// Los clips de audio se leen según la posición del cabezal: saltos, bucles y parada funcionan solos.
-    fn mix_audio_clips(
-        &self,
-        step: f64,
-        bus_l: &mut [f32; MIXER_TRACKS],
-        bus_r: &mut [f32; MIXER_TRACKS],
-    ) {
-        let any_solo = self.project.playlist_tracks.iter().any(|t| t.solo);
-        let seconds_per_step = 60.0 / self.project.bpm.max(30.0) as f64 / 4.0;
-        for clip in &self.project.playlist_clips {
-            let ClipKind::Audio {
-                sample_id,
-                mixer_track,
-            } = &clip.kind
-            else {
-                continue;
-            };
-            let local = step - clip.start_step as f64;
-            if local < 0.0 || local >= clip.length_steps as f64 {
-                continue;
-            }
-            let muted = self
-                .project
-                .playlist_tracks
-                .get(clip.track_index)
-                .is_some_and(|t| t.muted || (any_solo && !t.solo));
-            if muted || clip.muted {
-                continue;
-            }
-            let Some(buf) = self.project.samples.get(sample_id) else {
-                continue;
-            };
-            // con tempo variable la posición va por segundos transcurridos: el tono no cambia
-            let seconds = match &self.tempo_map {
-                Some(map) => {
-                    seconds_at(map, step) - seconds_at(map, clip.start_step as f64)
-                        + clip.offset_steps as f64 * seconds_per_step
-                }
-                None => (local + clip.offset_steps as f64) * seconds_per_step,
-            };
-            let pos = seconds * buf.sample_rate as f64;
-            let i = pos as usize;
-            if i + 1 >= buf.left.len() {
-                continue;
-            }
-            let frac = (pos - i as f64) as f32;
-            let routed = self.project.playlist_tracks.get(clip.track_index).and_then(|t| t.mixer_track);
-            let track = routed.unwrap_or(*mixer_track).min(MAX_INSERT);
-            let mut gain = if clip.gain_db != 0.0 { 10f32.powf(clip.gain_db / 20.0) } else { 1.0 };
-            if clip.fade_in > 0.0 {
-                gain *= (local as f32 / clip.fade_in).min(1.0);
-            }
-            if clip.fade_out > 0.0 {
-                gain *= ((clip.length_steps - local as f32) / clip.fade_out).clamp(0.0, 1.0);
-            }
-            bus_l[track] += (buf.left[i] + (buf.left[i + 1] - buf.left[i]) * frac) * gain;
-            bus_r[track] += (buf.right[i] + (buf.right[i + 1] - buf.right[i]) * frac) * gain;
-        }
-    }
-
     fn push_analyzer(&mut self, sample: f32) {
         self.analyzer_ring[self.analyzer_pos] = sample;
         self.analyzer_pos = (self.analyzer_pos + 1) % self.analyzer_ring.len();
@@ -1332,41 +1613,102 @@ impl AudioCore {
             return;
         }
         let any_solo = self.project.channels.iter().any(|c| c.solo);
-        for channel in &self.project.channels {
-            let ChannelInstrument::Clap(plugin) = &channel.instrument else {
-                continue;
-            };
-            let Some(instrument) = self
-                .instruments
-                .get_mut(&channel.id)
-                .filter(|i| i.plugin_id() == plugin.id)
-            else {
-                continue;
-            };
-            let latency = instrument.latency_samples();
-            let mut audio = *instrument.render(plugin, frames);
+        let channels = &self.project.channels;
+
+        // Una pasada (barata, sin IPC) sobre `self.instruments.iter_mut()`: es la única forma de
+        // sacar varios `&mut HostedInstrument` disjuntos a la vez en Rust estable (repetir
+        // `get_mut` por canal, uno a uno, no compila si hay que conservarlos todos para repartirlos
+        // después). Emparejar con los metadatos del canal (pan, volumen...) se hace aquí también,
+        // en serie, para no tener que volver a buscarlos tras la parte paralela.
+        struct Pending<'a> {
+            id: &'a str,
+            instrument: &'a mut crate::instrument::HostedInstrument,
+            plugin: &'a crate::model::PluginRef,
+            mixer_track: usize,
+            muted: bool,
+            solo: bool,
+            pan: f32,
+            volume: f32,
+            output: [[f32; 64]; 2],
+        }
+        let mut pending: Vec<Pending> = self
+            .instruments
+            .iter_mut()
+            .filter_map(|(id, instrument)| {
+                let channel = channels.iter().find(|c| &c.id == id)?;
+                let ChannelInstrument::Clap(plugin) = &channel.instrument else {
+                    return None;
+                };
+                if instrument.plugin_id() != plugin.id {
+                    return None;
+                }
+                Some(Pending {
+                    id,
+                    instrument,
+                    plugin,
+                    mixer_track: channel.mixer_track.min(MAX_INSERT),
+                    muted: channel.muted,
+                    solo: channel.solo,
+                    pan: channel.pan,
+                    volume: channel.volume,
+                    output: [[0.0; 64]; 2],
+                })
+            })
+            .collect();
+
+        // Solo los aislados (en otro proceso, de verdad bloqueados esperando el socket) se reparten
+        // entre hilos: los que corren en este mismo proceso (Clap/Vst3 en proceso) siguen en el
+        // hilo de audio, porque nada garantiza que admitan que se les llame desde otro hilo.
+        let is_remote = |i: &crate::instrument::HostedInstrument| {
+            matches!(i, crate::instrument::HostedInstrument::Remote(_))
+        };
+        if self.multithread_generators {
+            if let Some(pool) = &self.generator_pool {
+                let base = SyncPtr(pending.as_mut_ptr());
+                let n = pending.len();
+                pool.for_each(n, |idx| {
+                    // SAFETY: el pool reparte cada índice de `0..n` a un único hilo, una sola vez,
+                    // y `for_each` no vuelve hasta que todos han terminado; `pending` no se toca
+                    // desde fuera hasta entonces, así que cada `&mut Pending` es exclusivo.
+                    let item = unsafe { &mut *base.get(idx) };
+                    if is_remote(item.instrument) {
+                        item.output = *item.instrument.render(item.plugin, frames);
+                    }
+                });
+            }
+        }
+        // Lo que no se tocó arriba (todo si el multihilo está apagado, o los no-aislados si está
+        // encendido) se renderiza aquí, en serie, como siempre.
+        for item in &mut pending {
+            if !self.multithread_generators || self.generator_pool.is_none() || !is_remote(item.instrument) {
+                item.output = *item.instrument.render(item.plugin, frames);
+            }
+        }
+
+        for item in pending {
+            let mut audio = item.output;
+            let latency = item.instrument.latency_samples();
             let delay = self
                 .instrument_delays
-                .entry(channel.id.clone())
+                .entry(item.id.to_string())
                 .or_default();
             delay.set_length(
-                self.compensation.source[channel.mixer_track.min(MAX_INSERT)]
-                    .saturating_sub(latency),
+                self.compensation.source[item.mixer_track].saturating_sub(latency),
             );
             for i in 0..frames {
                 let sample = delay.process([audio[0][i], audio[1][i]]);
                 audio[0][i] = sample[0];
                 audio[1][i] = sample[1];
             }
-            let silent = channel.muted || (any_solo && !channel.solo);
-            let angle = (channel.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
+            let silent = item.muted || (any_solo && !item.solo);
+            let angle = (item.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
             let volume = if silent {
                 0.0
             } else {
-                channel.volume * std::f32::consts::SQRT_2
+                item.volume * std::f32::consts::SQRT_2
             };
             self.instrument_mix.push((
-                channel.mixer_track.min(MAX_INSERT),
+                item.mixer_track,
                 [angle.cos() * volume, angle.sin() * volume],
                 audio,
             ));
@@ -1554,6 +1896,16 @@ impl AudioCore {
         self.direct_out = (0..DIRECT_PAIRS).map(|_| [vec![0.0; max_frames], vec![0.0; max_frames]]).collect();
     }
 
+    /// Retardo real de la cola del monitor (en frames de entrada); `None` si no hay monitor activo
+    pub fn monitor_queue_frames(&self) -> Option<u32> {
+        self.monitor.as_deref().map(|m| m.queued_frames() as u32)
+    }
+
+    /// Frames perdidos por desbordamiento del canal del monitor; `None` si no hay monitor activo
+    pub fn monitor_lost_frames(&self) -> Option<u32> {
+        self.monitor.as_deref().map(|m| m.lost_frames() as u32)
+    }
+
     pub fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         let frames = out_l.len().min(out_r.len());
         for (pair, used) in self.direct_used.iter_mut().enumerate() {
@@ -1579,7 +1931,7 @@ impl AudioCore {
             self.idle_silent_samples = 0;
         } else {
             self.idle_silent_samples = self.idle_silent_samples.saturating_add(frames);
-            if self.idle_silent_samples > (self.sample_rate * 4.0) as usize {
+            if self.smart_disable && self.idle_silent_samples > (self.sample_rate * 4.0) as usize {
                 out_l[..frames].fill(0.0);
                 out_r[..frames].fill(0.0);
                 for i in 0..MIXER_TRACKS {
@@ -1592,7 +1944,7 @@ impl AudioCore {
 
         self.configure_compensation();
         if let Some(monitor) = &mut self.monitor {
-            monitor.prepare();
+            monitor.prepare(frames);
         }
 
         let (loop_start, mut loop_end) = match self.project.loop_mode {
@@ -1649,6 +2001,7 @@ impl AudioCore {
                     self.count_in = 0.0;
                     self.playing = true;
                     self.just_started = true;
+                    self.reset_all_plugins();
                 }
             }
             if self.playing {
@@ -1694,13 +2047,24 @@ impl AudioCore {
             self.play_bend_curves(chunk as f64 * steps_per_sample);
             self.render_instruments(chunk);
 
-            let mut bus_l = [0.0f32; MIXER_TRACKS];
-            let mut bus_r = [0.0f32; MIXER_TRACKS];
+            // Fase A: generadores propios (voces, clips, entrada monitorizada) hacia la entrada de
+            // cada pista del Mezclador. Usa un array local por muestra (como antes de introducir
+            // `track_scratch`), porque `mix_audio_clips` necesita `&mut [f32; MIXER_TRACKS]`
+            // completo; al final de cada muestra se copia a `track_scratch[pista].input[frame_i]`.
+            for ts in &mut self.track_scratch {
+                ts.main[..chunk].fill([0.0; 2]);
+                ts.peak = [0.0; 2];
+                ts.active = false;
+            }
+            for row in &mut self.compensation.edges {
+                for (_, _, buf) in row.iter_mut() {
+                    buf[..chunk].fill([0.0; 2]);
+                }
+            }
 
             for frame_i in 0..chunk {
-                bus_l.fill(0.0);
-                bus_r.fill(0.0);
-
+                let mut bus_l = [0.0f32; MIXER_TRACKS];
+                let mut bus_r = [0.0f32; MIXER_TRACKS];
                 for v in &mut self.synth_voices {
                     let (l, r) = v.next_sample(self.sample_rate);
                     let idx = v.mixer_track.min(MAX_INSERT);
@@ -1727,13 +2091,15 @@ impl AudioCore {
                 }
                 if let Some(v) = &mut self.preview {
                     let (l, r) = v.next_sample(self.sample_rate);
-                    bus_l[0] += l * self.preview_gain;
-                    bus_r[0] += r * self.preview_gain;
+                    let track = self.preview_track.min(MIXER_TRACKS - 1);
+                    bus_l[track] += l * self.preview_gain;
+                    bus_r[track] += r * self.preview_gain;
                 }
                 for v in &mut self.metronome_voices {
                     let (l, r) = v.next_sample(self.sample_rate);
-                    bus_l[0] += l;
-                    bus_r[0] += r;
+                    let track = self.metronome_track.min(MIXER_TRACKS - 1);
+                    bus_l[track] += l;
+                    bus_r[track] += r;
                 }
 
                 if self.playing && self.project.loop_mode == LoopMode::Song {
@@ -1741,7 +2107,7 @@ impl AudioCore {
                     if step >= loop_end {
                         step = loop_start + (step - loop_end) % loop_span;
                     }
-                    self.mix_audio_clips(step, &mut bus_l, &mut bus_r);
+                    mix_audio_clips(&self.project, &self.tempo_map, step, &mut bus_l, &mut bus_r);
                 }
 
                 if let Some(frame) = self
@@ -1749,25 +2115,32 @@ impl AudioCore {
                     .as_mut()
                     .and_then(|input| input.next(self.sample_rate))
                 {
-                    let selected = self.project.selected_mixer_track;
-                    let any_armed = self.project.mixer_tracks.iter().any(|t| t.record_input.is_some());
-                    for (i, track) in self
-                        .project
-                        .mixer_tracks
-                        .iter()
-                        .enumerate()
-                        .take(MIXER_TRACKS)
-                    {
-                        let global = self.monitor_all
-                            && if any_armed { track.record_input.is_some() } else { i == selected };
-                        if !track.input_monitor && !global {
-                            continue;
-                        }
-                        let left = track.record_input.unwrap_or(0) as usize;
-                        let right = if track.record_stereo { left + 1 } else { left };
-                        if left < frame.channels && right < frame.channels {
-                            bus_l[i] += frame.samples[left];
-                            bus_r[i] += frame.samples[right];
+                    // El monitorizado en directo solo suena mientras se graba de verdad: fuera de
+                    // una toma, armar o seleccionar una pista para "Escuchar entrada" no debe meter
+                    // ruido por los altavoces, solo sirve para comprobar niveles (level() en
+                    // input::Recorder, aparte de este bus). Seguimos leyendo `next()` igualmente
+                    // para no acumular la cola sin drenar.
+                    if self.recording_marker.is_some() {
+                        let selected = self.project.selected_mixer_track;
+                        let any_armed = self.project.mixer_tracks.iter().any(|t| t.record_input.is_some());
+                        for (i, track) in self
+                            .project
+                            .mixer_tracks
+                            .iter()
+                            .enumerate()
+                            .take(MIXER_TRACKS)
+                        {
+                            let global = self.monitor_all
+                                && if any_armed { track.record_input.is_some() } else { i == selected };
+                            if !track.input_monitor && !global {
+                                continue;
+                            }
+                            let left = track.record_input.unwrap_or(0) as usize;
+                            let right = if track.record_stereo { left + 1 } else { left };
+                            if left < frame.channels && right < frame.channels {
+                                bus_l[i] += frame.samples[left];
+                                bus_r[i] += frame.samples[right];
+                            }
                         }
                     }
                 }
@@ -1793,143 +2166,232 @@ impl AudioCore {
                 bus_l[0] = v[0];
                 bus_r[0] = v[1];
 
-                // Señal de disparo del sidechain: lo que entra en cada pista, antes de FX y envíos
+                // Señal de disparo del sidechain: lo que entra en cada pista, antes de FX y envíos.
+                // Se guarda una copia por muestra (`duck_snapshot`): la fase B ya no comparte el
+                // mismo paso de muestra que esto, así que no puede leer `duck_env` según se escribe.
                 let keys: [f32; MIXER_TRACKS] =
                     std::array::from_fn(|i| bus_l[i].abs().max(bus_r[i].abs()));
                 for (env, key) in self.duck_env.iter_mut().zip(keys) {
                     // ataque instantáneo, relajación ~120 ms
                     *env = key.max(*env * (1.0 - 1.0 / (0.12 * self.sample_rate)));
                 }
+                self.duck_snapshot[frame_i] = self.duck_env;
 
-                // Process Insert tracks into Master bus 0
-                for ordered in 0..self.routing.order.len() {
-                    let idx = self.routing.order[ordered];
-                    let mut l = bus_l[idx];
-                    let mut r = bus_r[idx];
-                    if idx == self.analyzer_track
-                        && l == 0.0
-                        && r == 0.0
-                        && self.mixer_fx[idx].is_empty()
-                    {
-                        self.push_analyzer(0.0);
-                    }
-                    // pista sin señal ni efectos (las colas de reverb/delay necesitan seguir): nada que hacer
-                    if l == 0.0
-                        && r == 0.0
-                        && self.mixer_fx[idx].is_empty()
-                        && !self.compensation.master[idx].has_pending()
-                        && !self.user_delay[idx].has_pending()
-                        && !self.user_delay_send[idx].has_pending()
-                        && self.project.mixer_tracks[idx].sends.iter().all(|&(to, _)| {
-                            !self
-                                .compensation
-                                .edges
-                                .get(&(idx, to))
-                                .is_some_and(|d| d.has_pending())
-                        })
-                    {
-                        continue;
-                    }
+                for i in 0..MIXER_TRACKS {
+                    self.track_scratch[i].input[frame_i] = [bus_l[i], bus_r[i]];
+                }
+            }
 
-                    if let Some(track) = self.project.mixer_tracks.get(idx) {
-                        if track.eq_bands.iter().any(|b| !b.is_flat()) {
-                            (l, r) = self.track_eq[idx].process(l, r, &track.eq_bands, self.sample_rate);
-                        }
-                        if let Some(fx_list) = self.mixer_fx.get_mut(idx) {
-                            for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
-                                if let Some(fx_cfg) = track.effects.get(fx_idx) {
-                                    (l, r) = apply_effect(
-                                        inst,
-                                        &mut self.plugins,
-                                        l,
-                                        r,
-                                        fx_cfg,
-                                        self.sample_rate,
-                                    );
-                                }
-                            }
-                        }
-
-                        if idx == self.analyzer_track {
-                            self.analyzer_ring[self.analyzer_pos] = (l + r) * 0.5;
-                            self.analyzer_pos = (self.analyzer_pos + 1) % self.analyzer_ring.len();
-                        }
-
-                        // Stereo Width (Mid/Side) + Phase Invert
-                        let mid = (l + r) * 0.5;
-                        let side = (l - r) * 0.5 * track.stereo_width.clamp(0.0, 2.0);
-                        let phase = if track.invert_phase { -1.0 } else { 1.0 };
-                        let sl = (mid + side) * phase;
-                        let sr = (mid - side) * phase;
-
-                        let pan_ang =
-                            (track.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
-                        let gain_l = pan_ang.cos() * std::f32::consts::SQRT_2;
-                        let gain_r = pan_ang.sin() * std::f32::consts::SQRT_2;
-                        let muted = track.muted || (any_mixer_solo && !track.solo);
-                        let mut vol = if muted { 0.0 } else { track.volume };
-                        if let Some((from, amount)) = track.sidechain {
-                            if from != idx && from < MIXER_TRACKS {
-                                vol *= 1.0
-                                    - amount.clamp(0.0, 1.0) * (self.duck_env[from] * 2.5).min(1.0);
-                            }
-                        }
-
-                        let out_tr_l = sl * gain_l * vol;
-                        let out_tr_r = sr * gain_r * vol;
-
-                        self.peaks_l[idx] = self.peaks_l[idx].max(out_tr_l.abs().min(1.5));
-                        self.peaks_r[idx] = self.peaks_r[idx].max(out_tr_r.abs().min(1.5));
-
-                        let aligned = self.compensation.master[idx].process([out_tr_l, out_tr_r]);
-                        let user_frames = ((track.delay_ms.clamp(-1000.0, 1000.0) * 0.001 * self.sample_rate) as i64 + self.user_extra as i64).max(0) as usize;
-                        self.user_delay[idx].set_length(user_frames);
-                        let aligned = self.user_delay[idx].process(aligned);
-                        self.user_delay_send[idx].set_length(user_frames);
-                        let send_out = self.user_delay_send[idx].process([out_tr_l, out_tr_r]);
-                        let direct_slot = track
-                            .output_pair
-                            .map(usize::from)
-                            .filter(|&p| self.direct_enabled && p < DIRECT_PAIRS && 2 * p + 1 < self.device_channels)
-                            .filter(|_| offset + frame_i < self.direct_out[0][0].len());
-                        if let Some(pair) = direct_slot {
-                            // salida directa al dispositivo: no pasa por el Maestro
-                            self.direct_used[pair] = true;
-                            self.direct_out[pair][0][offset + frame_i] += aligned[0];
-                            self.direct_out[pair][1][offset + frame_i] += aligned[1];
-                        } else if track.route_to_master {
-                            bus_l[0] += aligned[0];
-                            bus_r[0] += aligned[1];
-                        }
-                        if let Some(stems) = &mut self.stems {
-                            let at = self.stem_offset + offset + frame_i;
-                            if stems[idx].is_some() || out_tr_l != 0.0 || out_tr_r != 0.0 {
-                                let (left, right) = stems[idx].get_or_insert_with(Default::default);
-                                left.resize(at + 1, 0.0);
-                                right.resize(at + 1, 0.0);
-                                left[at] = aligned[0];
-                                right[at] = aligned[1];
-                            }
-                        }
-                        // Los envíos siguen el orden topológico y nunca realimentan una pista.
-                        for &(to, level) in &track.sends {
-                            if self.routing.allows(idx, to) {
-                                let aligned = self
-                                    .compensation
-                                    .edges
-                                    .get_mut(&(idx, to))
-                                    .map(|d| d.process(send_out))
-                                    .unwrap_or(send_out);
-                                bus_l[to] += aligned[0] * level;
-                                bus_r[to] += aligned[1] * level;
+            // Fase B: cada pista del Mezclador, de principio a fin de sus 64 muestras antes de
+            // pasar a la siguiente (antes: todas las pistas, muestra a muestra). Cada pista solo
+            // escribe su propio `track_scratch[idx]` y sus propios envíos salientes
+            // (`compensation.edges[idx]`): "tira" de lo que le entra por envío (en vez de que el
+            // origen lo "empuje" a un array compartido entre pistas), recorriendo `routing.order`
+            // hasta `idx` para sumar en el mismo orden en que el origen habría empujado antes. Así
+            // ninguna pista toca el estado de otra, que es lo que permitiría, más adelante, repartir
+            // esta fase entre varios hilos sin que se pisen entre sí.
+            // Una única pasada por el mapa de plugins (segura: cada entrada es disjunta de las
+            // demás) para sacar un puntero por plugin antes de repartir nada entre pistas: así un
+            // hilo del pool puede usar el suyo sin un `&mut HashMap` compartido con los demás.
+            // `clear` conserva la reserva: no hay asignación aquí salvo la primera vez que crece.
+            self.plugin_ptrs.clear();
+            self.plugin_ptrs
+                .extend(self.plugins.iter_mut().map(|(&id, p)| (id, SyncPtr(p.as_mut() as *mut _))));
+            // Fijos para todo el trozo: ninguno cambia de tanda a tanda dentro de él.
+            let stems_base = self.stems.as_mut().map(|v| SyncPtr(v.as_mut_ptr()));
+            let analyzer_track = self.analyzer_track;
+            let analyzer_ring_ptr = SyncPtr(&mut self.analyzer_ring as *mut Vec<f32>);
+            let analyzer_pos_ptr = SyncPtr(&mut self.analyzer_pos as *mut usize);
+            for level in 0..self.routing.levels.len() {
+                // Se tira de los envíos entrantes de golpe, una vez por pista de la tanda (no en
+                // cada una de sus 64 muestras): `incoming[idx]` respeta el mismo orden relativo
+                // que `order`, así que la suma da el mismo resultado en coma flotante que
+                // recorrerlo muestra a muestra. Una tanda solo recibe de tandas anteriores (ya
+                // terminadas), nunca de la suya: por eso es seguro hacerlo antes de repartir nada.
+                for &idx in &self.routing.levels[level] {
+                    for &from in &self.routing.incoming[idx] {
+                        if let Some(buf) = self.compensation.edge_buf(from, idx) {
+                            let buf = *buf;
+                            for frame_i in 0..chunk {
+                                self.track_scratch[idx].input[frame_i][0] += buf[frame_i][0];
+                                self.track_scratch[idx].input[frame_i][1] += buf[frame_i][1];
                             }
                         }
                     }
                 }
 
-                // Process Master bus 0
-                let mut ml = bus_l[0];
-                let mut mr = bus_r[0];
+                // Una pista va al pool solo si tiene al menos un plugin activo y todos los que
+                // tiene son aislados (en otro proceso, bloqueados esperando su propio socket: por
+                // eso merece la pena solaparlos). Con algún efecto nativo o en este mismo proceso,
+                // o si su id de plugin se repite en otra pista de la tanda, se queda en el hilo de
+                // audio, igual que toda la tanda sin al menos dos pistas así que repartir.
+                self.pooled_scratch.clear();
+                self.local_scratch.clear();
+                self.level_plugin_ids.clear();
+                if self.multithread_mixer && self.generator_pool.is_some() && self.stems.is_none() {
+                    for &idx in &self.routing.levels[level] {
+                        for fx_cfg in &self.project.mixer_tracks[idx].effects {
+                            if fx_cfg.enabled
+                                && fx_cfg.plugin.is_some()
+                                && self.plugin_ptrs.contains_key(&fx_cfg.id)
+                            {
+                                self.level_plugin_ids.push(fx_cfg.id);
+                            }
+                        }
+                    }
+                    for &idx in &self.routing.levels[level] {
+                        let track = &self.project.mixer_tracks[idx];
+                        let mut has_plugin = false;
+                        let mut poolable = true;
+                        for fx_cfg in &track.effects {
+                            if !fx_cfg.enabled || fx_cfg.plugin.is_none() {
+                                continue;
+                            }
+                            let Some(&SyncPtr(p)) = self.plugin_ptrs.get(&fx_cfg.id) else {
+                                continue;
+                            };
+                            // SAFETY: todavía en serie, antes de repartir nada entre hilos, y solo
+                            // se lee (`plugin_id`/`is_remote`): no hay ningún hilo tocando el
+                            // plugin a la vez.
+                            if unsafe { &(*p).plugin_id } != &fx_cfg.plugin.as_ref().unwrap().id {
+                                continue;
+                            }
+                            has_plugin = true;
+                            let unique = self
+                                .level_plugin_ids
+                                .iter()
+                                .filter(|&&id| id == fx_cfg.id)
+                                .count()
+                                == 1;
+                            if !unique || !unsafe { (*p).is_remote() } {
+                                poolable = false;
+                            }
+                        }
+                        if self.force_pool_all || (has_plugin && poolable) {
+                            self.pooled_scratch.push(idx);
+                        } else {
+                            self.local_scratch.push(idx);
+                        }
+                    }
+                } else {
+                    self.local_scratch.extend_from_slice(&self.routing.levels[level]);
+                }
+                if self.pooled_scratch.len() < 2 {
+                    self.local_scratch.extend(self.pooled_scratch.drain(..));
+                }
+
+                // Punteros disjuntos a lo que cada pista toca en exclusiva: permiten llamar a
+                // `process_track` desde cualquier hilo del pool sin un `&mut self` compartido.
+                let scratch_base = SyncPtr(self.track_scratch.as_mut_ptr());
+                let eq_base = SyncPtr(self.track_eq.as_mut_ptr());
+                let fx_base = SyncPtr(self.mixer_fx.as_mut_ptr());
+                let master_base = SyncPtr(self.compensation.master.as_mut_ptr());
+                let user_delay_base = SyncPtr(self.user_delay.as_mut_ptr());
+                let user_delay_send_base = SyncPtr(self.user_delay_send.as_mut_ptr());
+                let edges_base = SyncPtr(self.compensation.edges.as_mut_ptr());
+                let mixer_tracks = &self.project.mixer_tracks;
+                let duck_snapshot = &self.duck_snapshot;
+                let plugin_ptrs = &self.plugin_ptrs;
+                let sample_rate = self.sample_rate;
+                let user_extra = self.user_extra;
+                let stem_offset = self.stem_offset;
+                let run = |idx: usize| {
+                    // SAFETY: `idx` solo se entrega una vez por tanda, a un único hilo a la vez
+                    // (el pool no vuelve de `for_each` hasta que todos han terminado, y la parte
+                    // en serie de abajo solo llama con los índices que no se mandaron al pool):
+                    // cada `&mut` de aquí es exclusivo mientras dura esta llamada.
+                    let analyzer = if idx == analyzer_track {
+                        Some((
+                            unsafe { &mut *analyzer_ring_ptr.get(0) },
+                            unsafe { &mut *analyzer_pos_ptr.get(0) },
+                        ))
+                    } else {
+                        None
+                    };
+                    let stem = stems_base.map(|p| unsafe { &mut *p.get(idx) });
+                    process_track(
+                        idx,
+                        &mixer_tracks[idx],
+                        any_mixer_solo,
+                        sample_rate,
+                        user_extra,
+                        chunk,
+                        offset,
+                        stem_offset,
+                        duck_snapshot,
+                        unsafe { &mut *scratch_base.get(idx) },
+                        unsafe { &mut *eq_base.get(idx) },
+                        unsafe { &mut *fx_base.get(idx) },
+                        plugin_ptrs,
+                        unsafe { &mut *master_base.get(idx) },
+                        unsafe { &mut *user_delay_base.get(idx) },
+                        unsafe { &mut *user_delay_send_base.get(idx) },
+                        unsafe { &mut *edges_base.get(idx) },
+                        stem,
+                        analyzer,
+                    );
+                };
+                if !self.pooled_scratch.is_empty() {
+                    // Ya comprobado arriba: solo se llega aquí con pool de verdad y al menos dos
+                    // pistas que mandarle.
+                    let pool = self.generator_pool.as_ref().unwrap();
+                    let pooled = &self.pooled_scratch;
+                    self.pool_dispatch_count.fetch_add(1, Ordering::Relaxed);
+                    if !pool.for_each(pooled.len(), |i| run(pooled[i])) {
+                        // Un plugin aislado entró en pánico: silencia justo lo que esta tanda iba
+                        // a dejar a medias (sus salidas y sus envíos salientes), no el resto del
+                        // trozo, que ya se procesó o se procesará bien en su propia llamada.
+                        for &idx in pooled {
+                            self.track_scratch[idx].main[..chunk].fill([0.0; 2]);
+                            self.track_scratch[idx].peak = [0.0; 2];
+                            self.track_scratch[idx].active = false;
+                            for (_, _, buf) in self.compensation.edges[idx].iter_mut() {
+                                buf[..chunk].fill([0.0; 2]);
+                            }
+                        }
+                    }
+                }
+                for &idx in &self.local_scratch {
+                    run(idx);
+                }
+            }
+
+            // Pasada final, en serie: suma lo que cada pista dejó en su `main` al Maestro o a su
+            // salida directa, y vuelca picos/`direct_used`. Es la única parte que toca los sumideros
+            // compartidos entre pistas, así que hace falta que siga siendo en serie aunque la fase B
+            // de arriba se reparta entre hilos.
+            for ordered in 0..self.routing.order.len() {
+                let idx = self.routing.order[ordered];
+                self.peaks_l[idx] = self.peaks_l[idx].max(self.track_scratch[idx].peak[0]);
+                self.peaks_r[idx] = self.peaks_r[idx].max(self.track_scratch[idx].peak[1]);
+                if !self.track_scratch[idx].active {
+                    continue;
+                }
+                let track = &self.project.mixer_tracks[idx];
+                let direct_pair = track
+                    .output_pair
+                    .map(usize::from)
+                    .filter(|&p| self.direct_enabled && p < DIRECT_PAIRS && 2 * p + 1 < self.device_channels);
+                let route_to_master = track.route_to_master;
+                for frame_i in 0..chunk {
+                    let aligned = self.track_scratch[idx].main[frame_i];
+                    let direct_slot = direct_pair.filter(|_| offset + frame_i < self.direct_out[0][0].len());
+                    if let Some(pair) = direct_slot {
+                        // salida directa al dispositivo: no pasa por el Maestro
+                        self.direct_used[pair] = true;
+                        self.direct_out[pair][0][offset + frame_i] += aligned[0];
+                        self.direct_out[pair][1][offset + frame_i] += aligned[1];
+                    } else if route_to_master {
+                        self.track_scratch[0].input[frame_i][0] += aligned[0];
+                        self.track_scratch[0].input[frame_i][1] += aligned[1];
+                    }
+                }
+            }
+
+            // Fase C: bus Maestro, ya con todo lo que le llega de las pistas de la fase B.
+            for frame_i in 0..chunk {
+                let mut ml = self.track_scratch[0].input[frame_i][0];
+                let mut mr = self.track_scratch[0].input[frame_i][1];
                 if let Some(master) = self.project.mixer_tracks.first() {
                     if master.eq_bands.iter().any(|b| !b.is_flat()) {
                         (ml, mr) = self.track_eq[0].process(ml, mr, &master.eq_bands, self.sample_rate);
@@ -1937,9 +2399,14 @@ impl AudioCore {
                     if let Some(fx_list) = self.mixer_fx.first_mut() {
                         for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
                             if let Some(fx_cfg) = master.effects.get(fx_idx) {
+                                let plugin = if fx_cfg.enabled && fx_cfg.plugin.is_some() {
+                                    self.plugins.get_mut(&fx_cfg.id).map(|b| &mut **b)
+                                } else {
+                                    None
+                                };
                                 (ml, mr) = apply_effect(
                                     inst,
-                                    &mut self.plugins,
+                                    plugin,
                                     ml,
                                     mr,
                                     fx_cfg,
@@ -2015,10 +2482,10 @@ impl AudioEngineHandle {
 
         let (tx, rx) = unbounded::<AudioCommand>();
         let running = Arc::new(AtomicBool::new(true));
-        let host = cpal::default_host();
         let settings = crate::audio_settings::Settings::load();
+        let host = crate::audio_settings::preferred_host(&settings);
         let device = if let Some(name) = &settings.output_device {
-            crate::audio_settings::find_device(false, name)
+            crate::audio_settings::find_device(false, name, &settings)
         } else {
             host.default_output_device()
         };
@@ -2039,8 +2506,11 @@ impl AudioEngineHandle {
                     if let Some(frames) = settings.buffer_frames {
                         cfg.buffer_size = cpal::BufferSize::Fixed(frames);
                     }
-                    let telemetry =
-                        Arc::new(AudioTelemetry::new(format!("{dev_name} ({sr:.0} Hz)")));
+                    let telemetry = Arc::new(AudioTelemetry::new(format!(
+                        "{dev_name} ({sr:.0} Hz, {format:?}, {} canales, {})",
+                        cfg.channels,
+                        host.id().name()
+                    )));
                     let stream_res = match format {
                         cpal::SampleFormat::F32 => output_stream::<f32>(
                             &dev,
@@ -2049,6 +2519,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::F64 => output_stream::<f64>(
                             &dev,
@@ -2057,6 +2537,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I8 => output_stream::<i8>(
                             &dev,
@@ -2065,6 +2555,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I16 => output_stream::<i16>(
                             &dev,
@@ -2073,6 +2573,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I24 => output_stream::<cpal::I24>(
                             &dev,
@@ -2081,6 +2591,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I32 => output_stream::<i32>(
                             &dev,
@@ -2089,6 +2609,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::I64 => output_stream::<i64>(
                             &dev,
@@ -2097,6 +2627,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U8 => output_stream::<u8>(
                             &dev,
@@ -2105,6 +2645,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U16 => output_stream::<u16>(
                             &dev,
@@ -2113,6 +2663,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U24 => output_stream::<cpal::U24>(
                             &dev,
@@ -2121,6 +2681,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U32 => output_stream::<u32>(
                             &dev,
@@ -2129,6 +2699,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         cpal::SampleFormat::U64 => output_stream::<u64>(
                             &dev,
@@ -2137,6 +2717,16 @@ impl AudioEngineHandle {
                             rx.clone(),
                             Arc::clone(&telemetry),
                             settings.output_pair as usize * 2,
+                            settings.resampling_quality,
+                            settings.audio_thread_priority,
+                            settings.safe_overloads,
+                            settings.smart_disable,
+                            settings.preview_track,
+                            settings.metronome_track,
+                            settings.reset_plugins_on_transport,
+                            settings.play_truncated_notes_on_transport,
+                            settings.multithread_generators,
+                            settings.multithread_mixer,
                         ),
                         _ => Err("Formato de salida no compatible".to_string()),
                     };
@@ -2245,26 +2835,228 @@ fn build_tempo_map(project: &ProjectState) -> Option<Vec<f64>> {
     Some(map)
 }
 
+/// Los clips de audio se leen según la posición del cabezal: saltos, bucles y parada funcionan
+/// solos. Función libre (no método: necesita escribir en un campo de `AudioCore` -el buffer de
+/// entrada de la muestra actual- a la vez que lee `project`/`tempo_map`, otro campo disjunto).
+fn mix_audio_clips(
+    project: &ProjectState,
+    tempo_map: &Option<Vec<f64>>,
+    step: f64,
+    bus_l: &mut [f32; MIXER_TRACKS],
+    bus_r: &mut [f32; MIXER_TRACKS],
+) {
+    let any_solo = project.playlist_tracks.iter().any(|t| t.solo);
+    let seconds_per_step = 60.0 / project.bpm.max(30.0) as f64 / 4.0;
+    for clip in &project.playlist_clips {
+        let ClipKind::Audio {
+            sample_id,
+            mixer_track,
+        } = &clip.kind
+        else {
+            continue;
+        };
+        let local = step - clip.start_step as f64;
+        if local < 0.0 || local >= clip.length_steps as f64 {
+            continue;
+        }
+        let muted = project
+            .playlist_tracks
+            .get(clip.track_index)
+            .is_some_and(|t| t.muted || (any_solo && !t.solo));
+        if muted || clip.muted {
+            continue;
+        }
+        let Some(buf) = project.samples.get(sample_id) else {
+            continue;
+        };
+        // con tempo variable la posición va por segundos transcurridos: el tono no cambia
+        let seconds = match tempo_map {
+            Some(map) => {
+                seconds_at(map, step) - seconds_at(map, clip.start_step as f64)
+                    + clip.offset_steps as f64 * seconds_per_step
+            }
+            None => (local + clip.offset_steps as f64) * seconds_per_step,
+        };
+        let pos = seconds * buf.sample_rate as f64;
+        let i = pos as usize;
+        if i + 1 >= buf.left.len() {
+            continue;
+        }
+        let frac = (pos - i as f64) as f32;
+        let routed = project.playlist_tracks.get(clip.track_index).and_then(|t| t.mixer_track);
+        let track = routed.unwrap_or(*mixer_track).min(MAX_INSERT);
+        let mut gain = if clip.gain_db != 0.0 { 10f32.powf(clip.gain_db / 20.0) } else { 1.0 };
+        if clip.fade_in > 0.0 {
+            gain *= (local as f32 / clip.fade_in).min(1.0);
+        }
+        if clip.fade_out > 0.0 {
+            gain *= ((clip.length_steps - local as f32) / clip.fade_out).clamp(0.0, 1.0);
+        }
+        bus_l[track] += (buf.left[i] + (buf.left[i + 1] - buf.left[i]) * frac) * gain;
+        bus_r[track] += (buf.right[i] + (buf.right[i + 1] - buf.right[i]) * frac) * gain;
+    }
+}
+
 fn seconds_at(map: &[f64], step: f64) -> f64 {
     let last = map.len() - 1;
     let index = (step.max(0.0) as usize).min(last - 1);
     map[index] + (map[index + 1] - map[index]) * (step - index as f64)
 }
 
+/// `plugin` ya viene resuelto (buscado en el `HashMap` de plugins antes de llamar) para que esta
+/// función no necesite acceso directo al mapa: así sirve igual desde el hilo de audio en serie que,
+/// más adelante, desde un hilo del pool al que no se le puede dar un `&mut HashMap` compartido.
 fn apply_effect(
     instance: &mut EffectDspInstance,
-    plugins: &mut std::collections::HashMap<u64, Box<crate::clap_host::Processor>>,
+    plugin: Option<&mut crate::clap_host::Processor>,
     l: f32,
     r: f32,
     fx: &crate::model::MixerEffect,
     sample_rate: f32,
 ) -> (f32, f32) {
     match &fx.plugin {
-        Some(wanted) if fx.enabled => match plugins.get_mut(&fx.id) {
+        Some(wanted) if fx.enabled => match plugin {
             Some(p) if p.plugin_id == wanted.id => p.process(l, r, fx),
             _ => (l, r),
         },
         _ => instance.process(l, r, fx, sample_rate),
+    }
+}
+
+/// Procesa una pista del Mezclador durante un trozo entero de `chunk` muestras, a partir de lo que
+/// ya haya en `scratch.input` (lo propio más lo que le llegó por envío, ya sumado antes de llamar).
+/// Deja el resultado en `scratch.main`/`scratch.peak`/`scratch.active` y escribe sus propios envíos
+/// salientes en `edges`: no toca nada de otra pista ni del `HashMap` de plugins, así que se puede
+/// llamar desde cualquier hilo del pool, una pista a la vez (hoy todavía se llama en serie).
+#[allow(clippy::too_many_arguments)]
+fn process_track(
+    idx: usize,
+    track: &crate::model::MixerTrack,
+    any_mixer_solo: bool,
+    sample_rate: f32,
+    user_extra: usize,
+    chunk: usize,
+    offset: usize,
+    stem_offset: usize,
+    duck_snapshot: &[[f32; MIXER_TRACKS]],
+    scratch: &mut TrackScratch,
+    eq: &mut crate::eq::ParamEqDsp,
+    fx_list: &mut [(u64, EffectDspInstance)],
+    plugin_ptrs: &std::collections::HashMap<u64, SyncPtr<crate::clap_host::Processor>>,
+    master_delay: &mut crate::routing::StereoDelay,
+    user_delay: &mut crate::routing::StereoDelay,
+    user_delay_send: &mut crate::routing::StereoDelay,
+    edges: &mut [(usize, crate::routing::StereoDelay, [[f32; 2]; 64])],
+    mut stem: Option<&mut Option<(Vec<f32>, Vec<f32>)>>,
+    mut analyzer: Option<(&mut Vec<f32>, &mut usize)>,
+) {
+    for frame_i in 0..chunk {
+        let [mut l, mut r] = scratch.input[frame_i];
+        if let Some((ring, pos)) = analyzer.as_mut() {
+            if l == 0.0 && r == 0.0 && fx_list.is_empty() {
+                ring[**pos] = 0.0;
+                **pos = (**pos + 1) % ring.len();
+            }
+        }
+        // pista sin señal ni efectos (las colas de reverb/delay necesitan seguir): nada que hacer
+        if l == 0.0
+            && r == 0.0
+            && fx_list.is_empty()
+            && !master_delay.has_pending()
+            && !user_delay.has_pending()
+            && !user_delay_send.has_pending()
+            && track.sends.iter().all(|&(to, _)| {
+                !edges
+                    .iter()
+                    .find(|(t, _, _)| *t == to)
+                    .is_some_and(|(_, d, _)| d.has_pending())
+            })
+        {
+            continue;
+        }
+        scratch.active = true;
+
+        if track.eq_bands.iter().any(|b| !b.is_flat()) {
+            (l, r) = eq.process(l, r, &track.eq_bands, sample_rate);
+        }
+        for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
+            if let Some(fx_cfg) = track.effects.get(fx_idx) {
+                // Solo se busca en el mapa cuando de verdad hay un plugin que mirar: para un
+                // efecto nativo (sin plugin) sería un hash de más en cada muestra.
+                let plugin = if fx_cfg.enabled && fx_cfg.plugin.is_some() {
+                    // SAFETY: `plugin_ptrs` sale de una única pasada por `self.plugins.iter_mut()`
+                    // antes de repartir nada, así que cada puntero es exclusivo de su entrada en
+                    // el mapa. En serie (como se llama hoy) nunca hay dos usos a la vez del mismo
+                    // id; en el reparto real entre hilos habrá que forzar al hilo principal
+                    // cualquier pista cuyo id de plugin se repita en otra del mismo lote.
+                    plugin_ptrs.get(&fx_cfg.id).map(|p| unsafe { &mut *p.0 })
+                } else {
+                    None
+                };
+                (l, r) = apply_effect(inst, plugin, l, r, fx_cfg, sample_rate);
+            }
+        }
+
+        if let Some((ring, pos)) = analyzer.as_mut() {
+            ring[**pos] = (l + r) * 0.5;
+            **pos = (**pos + 1) % ring.len();
+        }
+
+        // Stereo Width (Mid/Side) + Phase Invert
+        let mid = (l + r) * 0.5;
+        let side = (l - r) * 0.5 * track.stereo_width.clamp(0.0, 2.0);
+        let phase = if track.invert_phase { -1.0 } else { 1.0 };
+        let sl = (mid + side) * phase;
+        let sr = (mid - side) * phase;
+
+        let pan_ang = (track.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
+        let gain_l = pan_ang.cos() * std::f32::consts::SQRT_2;
+        let gain_r = pan_ang.sin() * std::f32::consts::SQRT_2;
+        let muted = track.muted || (any_mixer_solo && !track.solo);
+        let mut vol = if muted { 0.0 } else { track.volume };
+        if let Some((from, amount)) = track.sidechain {
+            if from != idx && from < MIXER_TRACKS {
+                vol *= 1.0 - amount.clamp(0.0, 1.0) * (duck_snapshot[frame_i][from] * 2.5).min(1.0);
+            }
+        }
+
+        let out_tr_l = sl * gain_l * vol;
+        let out_tr_r = sr * gain_r * vol;
+
+        scratch.peak[0] = scratch.peak[0].max(out_tr_l.abs().min(1.5));
+        scratch.peak[1] = scratch.peak[1].max(out_tr_r.abs().min(1.5));
+
+        let aligned = master_delay.process([out_tr_l, out_tr_r]);
+        let user_frames = ((track.delay_ms.clamp(-1000.0, 1000.0) * 0.001 * sample_rate) as i64
+            + user_extra as i64)
+            .max(0) as usize;
+        user_delay.set_length(user_frames);
+        let aligned = user_delay.process(aligned);
+        user_delay_send.set_length(user_frames);
+        let send_out = user_delay_send.process([out_tr_l, out_tr_r]);
+        // El destino de `aligned` (salida directa o Maestro) se decide en la pasada final, en
+        // serie: aquí solo se guarda, para que esta pista no toque ningún estado compartido.
+        scratch.main[frame_i] = aligned;
+        if let Some(slot) = stem.as_mut() {
+            let at = stem_offset + offset + frame_i;
+            if slot.is_some() || out_tr_l != 0.0 || out_tr_r != 0.0 {
+                let (left, right) = slot.get_or_insert_with(Default::default);
+                left.resize(at + 1, 0.0);
+                right.resize(at + 1, 0.0);
+                left[at] = aligned[0];
+                right[at] = aligned[1];
+            }
+        }
+        // Los envíos siguen el orden topológico y nunca realimentan una pista (`edges` solo tiene
+        // entradas para los destinos permitidos). Se escriben en el propio buffer de salida del
+        // envío (que esta pista posee en exclusiva); la pista destino lo "tira" en su propio turno.
+        for &(to, level) in &track.sends {
+            if let Some((_, delay, buf)) = edges.iter_mut().find(|(t, _, _)| *t == to) {
+                let aligned = delay.process(send_out);
+                buf[frame_i][0] += aligned[0] * level;
+                buf[frame_i][1] += aligned[1] * level;
+            }
+        }
     }
 }
 
@@ -2317,21 +3109,69 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     rx_cb: crossbeam_channel::Receiver<AudioCommand>,
     tel_cb: Arc<AudioTelemetry>,
     first_channel: usize,
+    resampling_quality: crate::audio_settings::ResamplingQuality,
+    priority_level: u8,
+    safe_overloads: bool,
+    smart_disable: bool,
+    preview_track: usize,
+    metronome_track: usize,
+    reset_plugins_on_transport: bool,
+    play_truncated_notes_on_transport: bool,
+    multithread_generators: bool,
+    multithread_mixer: bool,
 ) -> Result<cpal::Stream, String> {
     use cpal::traits::DeviceTrait;
     const SCRATCH: usize = 2048;
     let sr = cfg.sample_rate as f32;
     let channels = cfg.channels as usize;
     let mut core = AudioCore::new(sr, project);
+    core.resampling_quality = resampling_quality;
+    core.smart_disable = smart_disable;
+    core.multithread_generators = multithread_generators;
+    core.multithread_mixer = multithread_mixer;
+    if multithread_generators || multithread_mixer {
+        // 3 hilos: de sobra para los pocos plugins aislados que suele haber a la vez (generadores
+        // o pistas del Mezclador), sin pasarse de hilos compitiendo por CPU con el propio hilo de
+        // audio. `for_each` despierta todos los hilos del pool en cada tanda aunque haya menos
+        // trabajo que hilos (ver `parallel.rs`), así que subir este número sin medirlo con tandas
+        // de verdad grandes solo añade despertares de más.
+        core.generator_pool = Some(crate::parallel::WorkerPool::new(3, move || {
+            apply_audio_thread_priority(priority_level);
+        }));
+    }
+    core.preview_track = preview_track;
+    core.metronome_track = metronome_track;
+    core.reset_plugins_on_transport = reset_plugins_on_transport;
+    core.play_truncated_notes_on_transport = play_truncated_notes_on_transport;
     core.enable_direct_outputs(SCRATCH, channels);
     tel_cb.device_channels.store(channels as u32, Ordering::Relaxed);
     let mut out_l = vec![0.0f32; SCRATCH];
     let mut out_r = vec![0.0f32; SCRATCH];
     let error_telemetry = Arc::clone(&tel_cb);
+    let mut priority_applied = false;
+    // «Safe overloads»: si el callback va muy justo de tiempo varias veces seguidas, se baja la
+    // prioridad pedida de vuelta a la normal del sistema operativo, para no congelar el resto del
+    // programa mientras dura la sobrecarga; se restaura en cuanto el CPU respira de nuevo.
+    let mut overload_streak: u32 = 0;
+    let mut ok_streak: u32 = 0;
+    let mut yielding_priority = false;
     dev.build_output_stream(
         cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             let start_t = std::time::Instant::now();
+            if !priority_applied {
+                // Con prioridad 0 ("Normal") no se toca nada: `apply_audio_thread_priority(0)`
+                // ahora fuerza de verdad SCHED_OTHER/nice 0 (hace falta para que «Overloads
+                // seguros» pueda ceder y volver a la normalidad), y llamarlo aquí sin que nadie
+                // haya subido antes la prioridad bajaría al hilo de lo que cpal o el driver le
+                // hubieran dado por su cuenta, para todo el que use el ajuste por defecto.
+                if priority_level > 0 {
+                    tel_cb.priority_status.store(apply_audio_thread_priority(priority_level), Ordering::Relaxed);
+                } else {
+                    tel_cb.priority_status.store(PRIORITY_NORMAL, Ordering::Relaxed);
+                }
+                priority_applied = true;
+            }
             while let Ok(cmd) = rx_cb.try_recv() {
                 core.handle_command(cmd);
             }
@@ -2385,6 +3225,12 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             tel_cb
                 .compensation_limited
                 .store(core.compensation.limited, Ordering::Relaxed);
+            tel_cb
+                .monitor_queue_frames
+                .store(core.monitor_queue_frames().unwrap_or(0), Ordering::Relaxed);
+            tel_cb
+                .monitor_lost_frames
+                .store(core.monitor_lost_frames().unwrap_or(0), Ordering::Relaxed);
             tel_cb.is_playing.store(core.playing || core.count_in > 0.0, Ordering::Relaxed);
             tel_cb
                 .playhead_step_bits
@@ -2410,6 +3256,25 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             let budget_s = frames as f32 / sr;
             let pct = start_t.elapsed().as_secs_f32() / budget_s.max(f32::EPSILON) * 100.0;
             tel_cb.cpu_pct_bits.store(pct.to_bits(), Ordering::Relaxed);
+
+            if safe_overloads && priority_level > 0 {
+                if pct > 90.0 {
+                    overload_streak += 1;
+                    ok_streak = 0;
+                } else {
+                    ok_streak += 1;
+                    overload_streak = 0;
+                }
+                if !yielding_priority && overload_streak >= 3 {
+                    tel_cb.priority_status.store(apply_audio_thread_priority(0), Ordering::Relaxed);
+                    tel_cb.safe_overload_active.store(true, Ordering::Relaxed);
+                    yielding_priority = true;
+                } else if yielding_priority && ok_streak >= 30 {
+                    tel_cb.priority_status.store(apply_audio_thread_priority(priority_level), Ordering::Relaxed);
+                    tel_cb.safe_overload_active.store(false, Ordering::Relaxed);
+                    yielding_priority = false;
+                }
+            }
         },
         move |err| {
             if err.kind() == cpal::ErrorKind::Xrun {
@@ -2428,6 +3293,22 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    /// «Overloads seguros» debe devolver de verdad el hilo a prioridad normal al ceder, no solo
+    /// dejar de pedir más: si esto no revierte, el hilo se queda con el nice bajo (más prioridad)
+    /// para siempre aunque el diálogo diga que está "cediendo".
+    #[cfg(unix)]
+    #[test]
+    fn apply_audio_thread_priority_zero_actually_restores_nice() {
+        let set_ok = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) == 0 };
+        if !set_ok {
+            eprintln!("SALTADO: este entorno no deja bajar el nice propio (RLIMIT_NICE)");
+            return;
+        }
+        apply_audio_thread_priority(0);
+        let after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert_eq!(after, 0, "ceder prioridad debe devolver el nice a 0");
+    }
 
     #[test]
     fn pcm_output_preserves_stereo_and_silences_extra_channels() {

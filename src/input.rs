@@ -11,6 +11,9 @@ pub struct MidiNote {
     pub note: i32,
     /// 0.0 = nota soltada
     pub velocity: f32,
+    /// Canal MIDI crudo (0..=15), para que la interfaz pueda distinguir notas de control (salto de
+    /// marcador, silenciado de generador) de notas musicales normales: ver `App::record_midi_notes`.
+    pub channel: u8,
 }
 
 /// Mensaje de canal validado. Los datos no pueden contener bytes de estado.
@@ -51,39 +54,94 @@ pub fn parse_midi(msg: &[u8]) -> Option<MidiNote> {
     Some(MidiNote {
         note: message.data1 as i32,
         velocity,
+        channel: message.status & 0x0f,
     })
 }
 
+/// Mensajes de tiempo real (byte suelto, sin datos): lo único que hace falta para la
+/// sincronización externa. `parse_message` los descarta a propósito (no son mensajes de canal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockEvent {
+    /// 0xF8: un tick de reloj MIDI (24 por negra).
+    Tick,
+    /// 0xFA: arrancar desde el principio.
+    Start,
+    /// 0xFB: continuar desde donde estaba.
+    Continue,
+    /// 0xFC: parar.
+    Stop,
+}
+
+fn parse_realtime(byte: u8) -> Option<ClockEvent> {
+    match byte {
+        0xf8 => Some(ClockEvent::Tick),
+        0xfa => Some(ClockEvent::Start),
+        0xfb => Some(ClockEvent::Continue),
+        0xfc => Some(ClockEvent::Stop),
+        _ => None,
+    }
+}
+
 pub struct MidiHub {
-    connections: Vec<MidiInputConnection<()>>,
+    connections: Vec<(String, MidiInputConnection<()>)>,
+    /// Puertos detectados a los que sí se pudo conectar.
     pub ports: Vec<String>,
+    /// Puertos que el sistema listó pero fallaron al conectar (para el badge "FAIL" del diálogo).
+    pub failed_ports: Vec<String>,
+    /// Puertos detectados pero desactivados por el usuario, sin ni siquiera intentar conectarlos.
+    /// Aparte de `ports`/`failed_ports` para que el diálogo los siga listando (si no, un puerto
+    /// desactivado desaparecía de la vista y no había forma de reactivarlo).
+    pub disabled_ports: Vec<String>,
     /// Copia de las notas para la interfaz (grabación en Piano Roll).
     pub events: Receiver<MidiNote>,
     events_tx: Sender<MidiNote>,
     pub controls: Receiver<MidiMessage>,
     controls_tx: Sender<MidiMessage>,
+    /// Solo llega algo aquí del puerto marcado como fuente de sincronización externa.
+    /// El instante va con cada evento porque lo pone el propio hilo de midir, en cuanto llega el
+    /// byte: `update()` en `main.rs` solo los drena cada 16-250 ms, y varios ticks a la vez con la
+    /// hora de cuando se procesan (no de cuando llegaron) arruinaría la estimación del BPM externo.
+    pub clock: Receiver<(std::time::Instant, ClockEvent)>,
+    clock_tx: Sender<(std::time::Instant, ClockEvent)>,
 }
 
 impl MidiHub {
     pub fn new(audio_tx: Sender<AudioCommand>) -> Self {
         let (events_tx, events) = unbounded();
         let (controls_tx, controls) = crossbeam_channel::bounded(1024);
+        let (clock_tx, clock) = crossbeam_channel::bounded(256);
         let mut hub = Self {
             connections: Vec::new(),
             ports: Vec::new(),
+            failed_ports: Vec::new(),
+            disabled_ports: Vec::new(),
             events,
             events_tx,
             controls_tx,
             controls,
+            clock_tx,
+            clock,
         };
-        hub.rescan(audio_tx);
+        hub.rescan(audio_tx, &std::collections::BTreeMap::new(), None);
         hub
     }
 
-    /// Conecta todas las entradas MIDI disponibles.
-    pub fn rescan(&mut self, audio_tx: Sender<AudioCommand>) {
+    /// Conecta las entradas MIDI detectadas, salvo las que `enabled` marca explícitamente como
+    /// desactivadas (un puerto que no está en el mapa se trata como activado, para que un
+    /// controlador recién enchufado funcione sin tener que ir a activarlo a mano). El puerto
+    /// `sync_source`, si lo hay, recibe también los mensajes de tiempo real (reloj/transporte)
+    /// que los demás descartan con `Ignore::All` (ruido para ellos, y la mayoría de controladores
+    /// no los manda nunca de todos modos).
+    pub fn rescan(
+        &mut self,
+        audio_tx: Sender<AudioCommand>,
+        enabled: &std::collections::BTreeMap<String, bool>,
+        sync_source: Option<&str>,
+    ) {
         self.connections.clear();
         self.ports.clear();
+        self.failed_ports.clear();
+        self.disabled_ports.clear();
         let Ok(probe) = MidiInput::new("Rustbeat") else {
             return;
         };
@@ -91,16 +149,38 @@ impl MidiHub {
             let name = probe
                 .port_name(&port)
                 .unwrap_or_else(|_| "Entrada MIDI".into());
+            // Mismo motivo que en `midi_output_devices`: en ALSA el propio cliente Rustbeat (esta
+            // entrada u otra, o la salida de `MasterSyncSender`) puede aparecer en su propia lista
+            // de puertos; conectarse a sí mismo sería un bucle de reenvío sin sentido.
+            if name.contains("Rustbeat") {
+                continue;
+            }
+            if !enabled.get(&name).copied().unwrap_or(true) {
+                self.disabled_ports.push(name);
+                continue;
+            }
             let Ok(mut input) = MidiInput::new("Rustbeat") else {
                 continue;
             };
-            input.ignore(Ignore::All);
+            let is_sync_source = sync_source == Some(name.as_str());
+            // Ignore::None también deja pasar SysEx, pero el único consumidor de este puerto en
+            // ese caso es parse_realtime/parse_message, que lo ignoran sin más.
+            input.ignore(if is_sync_source { Ignore::None } else { Ignore::All });
             let (audio, ui) = (audio_tx.clone(), self.events_tx.clone());
             let (controls, overflow) = (self.controls_tx.clone(), self.controls.clone());
+            let clock = self.clock_tx.clone();
             let connection = input.connect(
                 &port,
                 "rustbeat-in",
                 move |_, msg, _| {
+                    if is_sync_source {
+                        if let Some(&byte) = msg.first() {
+                            if let Some(event) = parse_realtime(byte) {
+                                let _ = clock.try_send((std::time::Instant::now(), event));
+                                return;
+                            }
+                        }
+                    }
                     if let Some(message) = parse_message(msg) {
                         let _ = audio.send(AudioCommand::MidiInput(message));
                         if message.status & 0xf0 == 0xb0 {
@@ -118,9 +198,12 @@ impl MidiHub {
                 },
                 (),
             );
-            if let Ok(c) = connection {
-                self.connections.push(c);
-                self.ports.push(name);
+            match connection {
+                Ok(c) => {
+                    self.connections.push((name.clone(), c));
+                    self.ports.push(name);
+                }
+                Err(_) => self.failed_ports.push(name),
             }
         }
     }
@@ -131,6 +214,22 @@ pub fn spanish_device_name(name: &str) -> String {
         "Default Audio Device" => "Dispositivo de audio predeterminado".into(),
         other => other.into(),
     }
+}
+
+/// Puertos de salida MIDI reales del sistema, para la lista "Salida" del diálogo de ajustes.
+pub fn midi_output_devices() -> Vec<String> {
+    let Ok(output) = midir::MidiOutput::new("Rustbeat") else {
+        return Vec::new();
+    };
+    output
+        .ports()
+        .iter()
+        .filter_map(|p| output.port_name(p).ok())
+        // En ALSA, cualquier cliente con un puerto abierto (incluido el propio Rustbeat, por sus
+        // conexiones de entrada en `MidiHub::rescan`) sale en la enumeración de "destinos" de
+        // salida. Mandarse el reloj a uno mismo no tiene sentido y además es un bucle.
+        .filter(|name| !name.contains("Rustbeat"))
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -158,12 +257,28 @@ pub struct Recorder {
     peaks: std::sync::Arc<parking_lot::Mutex<Vec<f32>>>,
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Desbordamientos/cortes que reporta el propio driver (distinto de `dropped`, que es la cola
+    /// interna de Rustbeat llenándose): esto es un xrun real del dispositivo de entrada.
+    xruns: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub sample_rate: u32,
     pub channels: usize,
     pub device_name: String,
+    /// Si el búfer pedido en Configuración de audio no lo admite esta entrada, el motivo por el
+    /// que se grabó con el tamaño por defecto en su lugar.
+    pub buffer_warning: Option<String>,
 }
 
 impl Recorder {
+    /// Muestras descartadas por desbordamiento hasta ahora, mientras la toma sigue en curso
+    pub fn dropped_now(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Xruns reales del driver de entrada hasta ahora (ver el campo `xruns`)
+    pub fn xruns_now(&self) -> u32 {
+        self.xruns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub fn start() -> Result<Self, String> {
         Self::start_with_monitor(None, true)
@@ -173,10 +288,10 @@ impl Recorder {
         monitor: Option<crate::monitor::MonitorSend>,
         capture: bool,
     ) -> Result<Self, String> {
-        let host = cpal::default_host();
         let settings = crate::audio_settings::Settings::load();
+        let host = crate::audio_settings::preferred_host(&settings);
         let device = if let Some(name) = &settings.input_device {
-            crate::audio_settings::find_device(true, name)
+            crate::audio_settings::find_device(true, name, &settings)
                 .ok_or_else(|| format!("La entrada seleccionada no está disponible: {name}"))?
         } else {
             host.default_input_device()
@@ -186,14 +301,20 @@ impl Recorder {
             .description()
             .map(|d| spanish_device_name(d.name()))
             .unwrap_or_else(|_| "Entrada predeterminada".into());
-        let supported = device.default_input_config().map_err(|e| e.to_string())?;
+        let (supported, mut buffer_warning) =
+            crate::audio_settings::input_config(&device, &settings)?;
         let format = supported.sample_format();
         let sample_rate = supported.sample_rate();
         let channels = supported.channels() as usize;
         if channels == 0 {
             return Err("La entrada no tiene canales".into());
         }
-        let config: cpal::StreamConfig = supported.into();
+        let mut config: cpal::StreamConfig = supported.into();
+        if buffer_warning.is_none() {
+            if let Some(frames) = settings.buffer_frames {
+                config.buffer_size = cpal::BufferSize::Fixed(frames);
+            }
+        }
         let (tx, blocks) = crossbeam_channel::bounded::<CaptureBlock>(64);
         let (free_tx, free) = crossbeam_channel::bounded(64);
         for _ in 0..64 {
@@ -203,142 +324,79 @@ impl Recorder {
         }
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let xruns = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let first_capture = std::sync::Arc::new(parking_lot::Mutex::new(None));
-        let stream = match format {
-            SampleFormat::F32 => input_stream::<f32>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::F64 => input_stream::<f64>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I8 => input_stream::<i8>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I16 => input_stream::<i16>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I24 => input_stream::<cpal::I24>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I32 => input_stream::<i32>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::I64 => input_stream::<i64>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U8 => input_stream::<u8>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U16 => input_stream::<u16>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U24 => input_stream::<cpal::U24>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U32 => input_stream::<u32>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            SampleFormat::U64 => input_stream::<u64>(
-                &device,
-                config,
-                tx,
-                free,
-                dropped.clone(),
-                total.clone(),
-                monitor.clone(),
-                capture,
-                first_capture.clone(),
-            ),
-            other => return Err(format!("Formato de entrada no compatible: {other}")),
-        }?;
+        // Función en vez de cerrarla sobre `tx`/`free`: si el búfer pedido no arranca de
+        // verdad (el chequeo de rangos admitidos no lo detectó antes), hace falta reintentar
+        // con el tamaño por defecto, y eso exige volver a llamar con las mismas colas.
+        let build = |config: cpal::StreamConfig,
+                     tx: Sender<CaptureBlock>,
+                     free: Receiver<Vec<f32>>|
+         -> Result<cpal::Stream, String> {
+            match format {
+                SampleFormat::F32 => input_stream::<f32>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::F64 => input_stream::<f64>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I8 => input_stream::<i8>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I16 => input_stream::<i16>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I24 => input_stream::<cpal::I24>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I32 => input_stream::<i32>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::I64 => input_stream::<i64>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U8 => input_stream::<u8>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U16 => input_stream::<u16>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U24 => input_stream::<cpal::U24>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U32 => input_stream::<u32>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                SampleFormat::U64 => input_stream::<u64>(
+                    &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
+                    capture, first_capture.clone(),
+                ),
+                other => Err(format!("Formato de entrada no compatible: {other}")),
+            }
+        };
+        let fixed_requested = buffer_warning.is_none() && settings.buffer_frames.is_some();
+        let stream = match build(config, tx.clone(), free.clone()) {
+            Ok(stream) => stream,
+            Err(err) if fixed_requested => {
+                config.buffer_size = cpal::BufferSize::Default;
+                buffer_warning = Some(format!(
+                    "El búfer de entrada pedido no lo admite este dispositivo ({err}); se usa el tamaño por defecto."
+                ));
+                build(config, tx, free)?
+            }
+            Err(err) => return Err(err),
+        };
         let level = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let level_writer = level.clone();
         let peaks = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<f32>::new()));
@@ -378,9 +436,11 @@ impl Recorder {
             peaks,
             dropped,
             total,
+            xruns,
             sample_rate,
             channels,
             device_name,
+            buffer_warning,
         })
     }
 
@@ -484,6 +544,20 @@ pub fn split_recording(
 
 const CAPTURE_FRAMES: usize = 2048;
 
+/// Instante real en que se capturó la muestra en `cursor`, a partir del retardo que cpal reporta
+/// entre "captura" y "callback" para este bloque. Pura para poder probarla sin dispositivo real:
+/// el resultado debe recuperar el mismo instante de inicio sin importar en qué bloque cuaje el
+/// aviso (`first_capture`). No cambiar esta cuenta sin volver a pasar esa prueba.
+fn capture_instant(
+    now: std::time::Instant,
+    callback_to_capture_delay: std::time::Duration,
+    cursor: usize,
+    input_rate: u32,
+) -> Option<std::time::Instant> {
+    let elapsed = std::time::Duration::from_secs_f64(cursor as f64 / input_rate as f64);
+    now.checked_sub(callback_to_capture_delay + elapsed)
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -491,6 +565,7 @@ fn input_stream<T>(
     free: Receiver<Vec<f32>>,
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    xruns: std::sync::Arc<std::sync::atomic::AtomicU32>,
     monitor: Option<crate::monitor::MonitorSend>,
     capture: bool,
     first_capture: std::sync::Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
@@ -510,9 +585,9 @@ where
                 if capture && !stamped && !data.is_empty() {
                     let stamp = info.timestamp();
                     if let Some(delay) = stamp.callback.checked_duration_since(stamp.capture) {
-                        let elapsed =
-                            std::time::Duration::from_secs_f64(cursor as f64 / input_rate as f64);
-                        if let Some(time) = std::time::Instant::now().checked_sub(delay + elapsed) {
+                        if let Some(time) =
+                            capture_instant(std::time::Instant::now(), delay, cursor, input_rate)
+                        {
                             if let Some(mut slot) = first_capture.try_lock() {
                                 *slot = Some(time);
                                 stamped = true;
@@ -521,6 +596,7 @@ where
                     }
                 }
                 if let Some(monitor) = &monitor {
+                    monitor.note_input_block(data.len() / channels);
                     for source in data.chunks_exact(channels) {
                         let mut frame = crate::monitor::InputFrame {
                             samples: [0.0; 64],
@@ -557,8 +633,42 @@ where
                 }
                 total.store(cursor as u64, std::sync::atomic::Ordering::Relaxed);
             },
-            |error| eprintln!("Error en la entrada de audio: {error}"),
+            move |error| {
+                eprintln!("Error en la entrada de audio: {error}");
+                if error.kind() == cpal::ErrorKind::Xrun {
+                    xruns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_instant_recovers_the_same_real_start_whether_the_stamp_lands_on_the_first_block_or_a_later_one() {
+        // t0: instante real en que se capturó la muestra 0 de la toma. Si el aviso cuaja en el
+        // primer bloque que llega (lo normal), "ahora" es t0 + delay y cursor = 0. Si se retrasa a
+        // un bloque posterior (el primero llegó vacío, o no se pudo bloquear `first_capture`),
+        // "ahora" es t0 + cursor/frecuencia + delay: la cuenta debe seguir recuperando el mismo t0,
+        // sea cual sea el motivo del retraso (incluido un búfer de entrada mayor).
+        let t0 = std::time::Instant::now();
+        let rate = 48000u32;
+        let delay = std::time::Duration::from_millis(5);
+        let stamped_on_first_block = capture_instant(t0 + delay, delay, 0, rate).unwrap();
+        let cursor_at_later_stamp = 2048; // un bloque entero ya procesado antes de poder avisar
+        let elapsed =
+            std::time::Duration::from_secs_f64(cursor_at_later_stamp as f64 / rate as f64);
+        let stamped_on_a_later_block =
+            capture_instant(t0 + elapsed + delay, delay, cursor_at_later_stamp, rate).unwrap();
+        let diff = stamped_on_first_block.max(stamped_on_a_later_block)
+            - stamped_on_first_block.min(stamped_on_a_later_block);
+        assert!(
+            diff < std::time::Duration::from_micros(50),
+            "ambos deben recuperar el mismo instante real de inicio: diff={diff:?}"
+        );
+    }
 }

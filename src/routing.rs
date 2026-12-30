@@ -3,6 +3,15 @@ use crate::model::{MIXER_TRACKS, MixerTrack};
 
 pub struct Plan {
     pub order: Vec<usize>,
+    /// `order` agrupado en tandas: todas las pistas de una tanda son independientes entre sí (ninguna
+    /// recibe un envío de otra de la misma tanda), así que se pueden procesar en paralelo; una tanda
+    /// solo puede empezar cuando ha terminado la anterior, porque sus pistas pueden depender de ella.
+    pub levels: Vec<Vec<usize>>,
+    /// Por pista destino, de quién recibe un envío, en el mismo orden relativo que `order` (así la
+    /// suma de los envíos entrantes da el mismo resultado en coma flotante que recorrer `order` cada
+    /// vez). Deja a cada pista sumar sus envíos entrantes de una vez, antes de entrar en su propio
+    /// bucle de muestra a muestra, en vez de recorrer `order` entero en cada una de sus 64 muestras.
+    pub incoming: Vec<Vec<usize>>,
     edges: [[bool; MIXER_TRACKS]; MIXER_TRACKS],
 }
 
@@ -61,7 +70,31 @@ impl Plan {
                 }
             }
         }
-        Self { order, edges }
+        // Niveles para repartir entre hilos: la profundidad de cada pista es 1 + la mayor
+        // profundidad de quien le envía (0 si no recibe de nadie). `order` ya está en orden
+        // topológico, así que recorrerlo una vez basta para que cada `depth[from]` esté resuelto
+        // antes de necesitarlo.
+        let mut depth = [0usize; MIXER_TRACKS];
+        for &node in &order {
+            depth[node] = (0..MIXER_TRACKS)
+                .filter(|&from| edges[from][node])
+                .map(|from| depth[from] + 1)
+                .max()
+                .unwrap_or(0);
+        }
+        let mut levels = vec![Vec::new(); order.iter().map(|&n| depth[n]).max().map_or(0, |m| m + 1)];
+        for &node in &order {
+            levels[depth[node]].push(node);
+        }
+        let mut incoming = vec![Vec::new(); MIXER_TRACKS];
+        for &from in &order {
+            for to in 1..count {
+                if edges[from][to] {
+                    incoming[to].push(from);
+                }
+            }
+        }
+        Self { order, levels, incoming, edges }
     }
 
     pub fn allows(&self, from: usize, to: usize) -> bool {
@@ -103,6 +136,28 @@ mod tests {
         assert_eq!(repaired.order.len(), MIXER_TRACKS - 1);
         assert!(!(repaired.allows(1, 7) && repaired.allows(7, 2) && repaired.allows(2, 1)));
     }
+
+    /// Las tandas (`levels`) no cambian `order`: solo lo agrupan por profundidad, para saber qué
+    /// pistas no dependen entre sí y se pueden procesar en paralelo.
+    #[test]
+    fn levels_group_order_by_depth_without_changing_it() {
+        let mut p = ProjectState::new_empty();
+        p.mixer_tracks[5].sends = vec![(2, 1.0)];
+        let plan = Plan::build(&p.mixer_tracks);
+        let mut seen: Vec<usize> = Vec::new();
+        for level in &plan.levels {
+            seen.extend(level);
+        }
+        assert_eq!(seen.len(), plan.order.len(), "cada pista del orden debe estar en una tanda");
+        let mut sorted_levels = seen.clone();
+        let mut sorted_order = plan.order.clone();
+        sorted_levels.sort_unstable();
+        sorted_order.sort_unstable();
+        assert_eq!(sorted_levels, sorted_order, "las tandas deben contener exactamente las mismas pistas que el orden");
+        let level_of = |n: usize| plan.levels.iter().position(|l| l.contains(&n)).unwrap();
+        assert!(level_of(5) < level_of(2), "2 recibe de 5: debe ir en una tanda posterior");
+        assert_eq!(level_of(1), level_of(3), "sin relación entre ellas: misma tanda");
+    }
 }
 
 #[derive(Default)]
@@ -122,6 +177,14 @@ impl StereoDelay {
     }
     pub fn has_pending(&self) -> bool {
         self.nonzero > 0
+    }
+    /// Vacía la línea en el sitio (sin tocar su longitud ni reservar memoria nueva): válido en
+    /// el hilo de audio, a diferencia de volver a `Default::default()` (que al perder la longitud
+    /// fuerza una reserva nueva en la siguiente llamada a `set_length`).
+    pub fn reset(&mut self) {
+        self.data.fill([0.0; 2]);
+        self.position = 0;
+        self.nonzero = 0;
     }
     pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
         if self.data.is_empty() {
@@ -145,7 +208,12 @@ pub struct Compensation {
     pub native: Vec<StereoDelay>,
     pub direct: Vec<StereoDelay>,
     pub master: Vec<StereoDelay>,
-    pub edges: std::collections::HashMap<(usize, usize), StereoDelay>,
+    /// Líneas de retardo de los envíos, indexadas por pista de origen (no por `(from, to)` en un
+    /// `HashMap`): así cada pista solo toca su propia entrada, lo que permite repartir pistas entre
+    /// hilos sin que dos puedan pisarse la una a la otra. El tercer campo es la salida ya retardada
+    /// del envío en el trozo actual (la escribe la pista de origen; la de destino solo la lee: así
+    /// "tira" de sus envíos en vez de que el origen "empuje" a un array compartido entre pistas).
+    pub edges: Vec<Vec<(usize, StereoDelay, [[f32; 2]; 64])>>,
     pub source: [usize; MIXER_TRACKS],
     pub input: [usize; MIXER_TRACKS],
     pub output: [usize; MIXER_TRACKS],
@@ -159,7 +227,7 @@ impl Default for Compensation {
             native: (0..MIXER_TRACKS).map(|_| StereoDelay::default()).collect(),
             direct: (0..MIXER_TRACKS).map(|_| StereoDelay::default()).collect(),
             master: (0..MIXER_TRACKS).map(|_| StereoDelay::default()).collect(),
-            edges: Default::default(),
+            edges: (0..MIXER_TRACKS).map(|_| Vec::new()).collect(),
             source: [0; MIXER_TRACKS],
             input: [0; MIXER_TRACKS],
             output: [0; MIXER_TRACKS],
@@ -240,17 +308,36 @@ impl Compensation {
                 0
             });
         }
-        self.edges.retain(|&(from, to), _| plan.allows(from, to));
+        for from in 0..MIXER_TRACKS {
+            self.edges[from].retain(|(to, _, _)| plan.allows(from, *to));
+        }
         for from in 1..MIXER_TRACKS {
             for to in 1..MIXER_TRACKS {
                 if plan.allows(from, to) {
-                    self.edges
-                        .entry((from, to))
-                        .or_default()
-                        .set_length(self.input[to].saturating_sub(self.output[from]));
+                    let len = self.input[to].saturating_sub(self.output[from]);
+                    match self.edges[from].iter_mut().find(|(t, _, _)| *t == to) {
+                        Some((_, delay, _)) => delay.set_length(len),
+                        None => {
+                            let mut delay = StereoDelay::default();
+                            delay.set_length(len);
+                            self.edges[from].push((to, delay, [[0.0; 2]; 64]));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// Línea de retardo del envío `from -> to` y su buffer de salida del trozo actual (que la
+    /// pista de origen rellena al procesarse), si el envío existe (lo decide `Plan::allows`).
+    pub fn edge_mut(&mut self, from: usize, to: usize) -> Option<(&mut StereoDelay, &mut [[f32; 2]; 64])> {
+        self.edges.get_mut(from)?.iter_mut().find(|(t, _, _)| *t == to).map(|(_, d, buf)| (d, buf))
+    }
+
+    /// Solo el buffer de salida del envío `from -> to` del trozo actual (para que la pista de
+    /// destino lo lea al "tirar" de sus envíos entrantes).
+    pub fn edge_buf(&self, from: usize, to: usize) -> Option<&[[f32; 2]; 64]> {
+        self.edges.get(from)?.iter().find(|(t, _, _)| *t == to).map(|(_, _, buf)| buf)
     }
 }
 
@@ -276,7 +363,7 @@ mod compensation_tests {
         for n in 0..192 {
             let impulse = if n == 0 { 1.0 } else { 0.0 };
             let processed = mock_fx.process([impulse; 2]);
-            let send = c.edges.get_mut(&(5, 2)).unwrap().process(processed);
+            let send = c.edge_mut(5, 2).unwrap().0.process(processed);
             let local_bus = c.direct[2].process([impulse; 2]);
             let bus = c.master[2].process([local_bus[0] + send[0]; 2]);
             let source = c.master[5].process(processed);

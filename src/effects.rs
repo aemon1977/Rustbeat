@@ -15,6 +15,14 @@ impl ModDelayDsp {
         Self { buffer: [vec![0.0; size], vec![0.0; size]], write: 0, phase: 0.0 }
     }
 
+    /// Vacía el búfer en el sitio (sin reservar memoria nueva): válido en el hilo de audio.
+    pub fn reset(&mut self) {
+        self.buffer[0].fill(0.0);
+        self.buffer[1].fill(0.0);
+        self.write = 0;
+        self.phase = 0.0;
+    }
+
     pub fn process(&mut self, input: [f32; 2], fx: &MixerEffect, sr: f32) -> [f32; 2] {
         let flanger = fx.effect_type == EffectType::Flanger;
         let rate = 0.05 + fx.p1 * if flanger { 3.0 } else { 4.0 };

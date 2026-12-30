@@ -99,6 +99,14 @@ impl HostedInstrument {
             Self::Remote(i) => i.audio.held_notes(),
         }
     }
+    /// Reinicia envolventes, LFOs, filtros y voces del plugin («Reiniciar plugins en transporte»).
+    pub fn reset(&mut self) {
+        match self {
+            Self::Clap(i) => i.reset(),
+            Self::Vst3(i) => i.reset(),
+            Self::Remote(i) => i.audio.reset(),
+        }
+    }
     pub fn render(&mut self, reference: &PluginRef, frames: usize) -> &[[f32; 64]; 2] {
         match self {
             Self::Clap(i) => i.render(reference, frames),

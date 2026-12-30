@@ -92,9 +92,13 @@ impl ProjectState {
     pub fn apply_midi_cc(&mut self, channel: u8, controller: u8, value: u8) -> bool {
         self.apply_midi_cc_fraction(channel, controller, value.min(127) as f32 / 127.0)
     }
+    #[cfg(test)]
     pub fn apply_midi_cc_fraction(&mut self, channel: u8, controller: u8, fraction: f32) -> bool {
         self.apply_midi_source(channel, MidiSource::Cc(controller), fraction)
     }
+    /// Sin "pickup": solo queda para los tests que no les interesa (ver `apply_midi_source_with_pickup`,
+    /// que es lo que usa de verdad el motor de audio).
+    #[cfg(test)]
     pub fn apply_midi_source(&mut self, channel: u8, source: MidiSource, fraction: f32) -> bool {
         let mut matched = false;
         for i in 0..self.midi_bindings.len() {
@@ -111,6 +115,107 @@ impl ProjectState {
         }
         matched
     }
+    /// Como `apply_midi_source`, pero para un único objetivo ya resuelto (p. ej. con el "pickup"
+    /// de `midi_control_events`, que decide binding a binding si toca aplicar o no).
+    pub fn apply_binding(&mut self, target: &AutoTarget, normalized: f32) -> bool {
+        if self.automation_read(target).is_some() {
+            self.automation_write(target, normalized);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `automation_read` devuelve el valor normalizado 0..1 para parámetros de plugin, pero el
+    /// valor crudo (p. ej. volumen 0..1.25, tempo 40..240) para todo lo demás: hay que
+    /// normalizarlo con el mismo rango para comparar (ver `ProjectState::add_automation_clip`,
+    /// que hace exactamente esto). Para un parámetro de plugin `target.range()` es (0.0, 1.0), así
+    /// que la cuenta no le cambia nada.
+    fn normalize_for_range(target: &AutoTarget, raw: f32) -> f32 {
+        let (min, max) = target.range();
+        ((raw - min) / (max - min).max(f32::EPSILON)).clamp(0.0, 1.0)
+    }
+
+    /// Sin tocar nada, dice si el pickup dejaría pasar `normalized` para `target` ahora mismo (ver
+    /// `apply_binding_with_pickup`); para poder decidir si grabar un valor en la automatización
+    /// ANTES de escribirlo de verdad (`add_automation_clip` arranca el clip en el valor previo).
+    pub fn pickup_allows(&mut self, target: &AutoTarget, normalized: f32, pickup: bool, caught_up: &[(AutoTarget, f32)]) -> bool {
+        if !pickup {
+            return true;
+        }
+        let Some(current) = self.automation_read(target) else {
+            return false;
+        };
+        let current = Self::normalize_for_range(target, current);
+        let still_caught = caught_up.iter().any(|(t, written)| t == target && (written - current).abs() <= 1e-4);
+        still_caught || pickup_reached(current, normalized)
+    }
+
+    /// Como `apply_binding`, pero con "pickup" (ver `pickup_allows`/`pickup_reached`): no hace
+    /// nada hasta que el control físico coincide con el valor actual del parámetro, para no dar un
+    /// salto brusco al empezar a moverlo. `caught_up` guarda, por objetivo, el último valor
+    /// normalizado que esta función escribió; mientras el valor leído siga siendo ese (nadie más
+    /// lo ha tocado desde entonces, ni automatización ni otro control), se considera que sigue
+    /// "enganchado" y no hace falta volver a acercarse. En cuanto algo externo lo cambia, se
+    /// rearma solo. Devuelve si de verdad llegó a escribir el valor (no si solo existía el vínculo).
+    pub fn apply_binding_with_pickup(
+        &mut self,
+        target: &AutoTarget,
+        normalized: f32,
+        pickup: bool,
+        caught_up: &mut Vec<(AutoTarget, f32)>,
+    ) -> bool {
+        if !self.pickup_allows(target, normalized, pickup, caught_up) {
+            caught_up.retain(|(t, _)| t != target);
+            return false;
+        }
+        if !self.apply_binding(target, normalized) {
+            return false;
+        }
+        if pickup {
+            // Se guarda lo que de verdad quedó escrito (no lo pedido): si el objetivo redondea,
+            // escalona o satura el valor, hay que compararse contra eso la próxima vez, o
+            // parecería que algo externo lo cambió y se rearmaría el pickup en cada movimiento.
+            let written = self
+                .automation_read(target)
+                .map_or(normalized, |raw| Self::normalize_for_range(target, raw));
+            caught_up.retain(|(t, _)| t != target);
+            caught_up.push((target.clone(), written));
+        }
+        true
+    }
+
+    /// Como `apply_midi_source`, pero con "pickup" para cada vínculo que encaje (ver
+    /// `apply_binding_with_pickup`). Devuelve si existía algún vínculo (para que el que llama no
+    /// trate el mensaje como sin consumir solo porque el pickup bloqueó la escritura esta vez).
+    pub fn apply_midi_source_with_pickup(
+        &mut self,
+        channel: u8,
+        source: MidiSource,
+        fraction: f32,
+        pickup: bool,
+        caught_up: &mut Vec<(AutoTarget, f32)>,
+    ) -> bool {
+        let bindings: Vec<_> = self
+            .midi_bindings
+            .iter()
+            .filter(|b| b.matches(channel, source))
+            .cloned()
+            .collect();
+        let mut matched = false;
+        for binding in bindings {
+            matched |= self.automation_read(&binding.target).is_some();
+            let normalized = binding.normalized_fraction(fraction);
+            self.apply_binding_with_pickup(&binding.target, normalized, pickup, caught_up);
+        }
+        matched
+    }
+}
+
+/// «Pickup»: si el control físico ya está cerca del valor actual del parámetro, se considera
+/// "alcanzado" y a partir de ahí se aplica sin más comprobación (ver `apply_binding_with_pickup`).
+pub fn pickup_reached(current: f32, incoming: f32) -> bool {
+    (current - incoming).abs() <= 0.04
 }
 
 fn fine(msb: u8, lsb: u8) -> f32 {
@@ -293,6 +398,36 @@ impl AutomationRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pickup_only_reaches_once_the_physical_value_is_close_to_the_target() {
+        assert!(!pickup_reached(0.8, 0.1));
+        assert!(!pickup_reached(0.8, 0.76));
+        assert!(pickup_reached(0.8, 0.78));
+        assert!(pickup_reached(0.8, 0.8));
+        assert!(pickup_reached(0.0, 0.03));
+    }
+
+    #[test]
+    fn pickup_blocks_until_reached_then_applies_until_rearmed() {
+        let mut p = ProjectState::new_empty();
+        p.bind_midi(0, 74, AutoTarget::MixerVolume(0));
+        // El volumen se guarda en bruto (rango 0..1.25, ver `AutoTarget::range`), no normalizado:
+        // 1.0 de volumen == 0.8 normalizado, que es con lo que hay que comparar el CC entrante.
+        p.mixer_tracks[0].volume = 1.0;
+        let mut caught_up = Vec::new();
+        // lejos del valor actual (0.1 contra 0.8 normalizado): el CC está vinculado (hay que
+        // consumirlo, no dejarlo caer a otro manejador), pero el pickup bloquea la escritura.
+        assert!(p.apply_midi_source_with_pickup(0, MidiSource::Cc(74), 0.1, true, &mut caught_up));
+        assert_eq!(p.mixer_tracks[0].volume, 1.0);
+        // ya cerca (0.78 contra 0.8): se "engancha" y aplica.
+        assert!(p.apply_midi_source_with_pickup(0, MidiSource::Cc(74), 0.78, true, &mut caught_up));
+        assert!((p.mixer_tracks[0].volume - 0.975).abs() < 1e-6);
+        // enganchado, ya no hace falta volver a acercarse.
+        assert!(p.apply_midi_source_with_pickup(0, MidiSource::Cc(74), 0.2, true, &mut caught_up));
+        assert!((p.mixer_tracks[0].volume - 0.25).abs() < 1e-6);
+    }
+
     #[test]
     fn links_follow_channels_ranges_inversion_and_save_reload() {
         let mut p = ProjectState::new_empty();

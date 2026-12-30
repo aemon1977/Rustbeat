@@ -548,6 +548,20 @@ impl Processor {
         self.run(fx);
         (!self.failed).then_some(self.output)
     }
+
+    /// Reinicia envolventes, LFOs, filtros y voces del plugin («Reiniciar plugins en transporte»).
+    pub fn reset(&mut self) {
+        self.dry_delay.reset();
+        self.input = [[0.0; BLOCK]; 2];
+        self.output = [[0.0; BLOCK]; 2];
+        self.dry = [[0.0; BLOCK]; 2];
+        self.position = 0;
+        match &mut self.engine {
+            Backend::Clap(audio) => audio.reset(),
+            Backend::Vst3(effect) => effect.reset(),
+            Backend::Remote(remote) => remote.reset(),
+        }
+    }
 }
 
 /// Procesa muestra a muestra acumulando bloques: añade 64 muestras de retardo (~1,3 ms)
@@ -578,6 +592,12 @@ impl Processor {
         if let Backend::Vst3(effect) = &mut self.engine {
             effect.set_transport(transport);
         }
+    }
+
+    /// `true` si corre en un proceso aparte: solo esos son seguros de llamar desde un hilo que no
+    /// sea el de audio (los CLAP/VST3 en este mismo proceso no dan esa garantía).
+    pub fn is_remote(&self) -> bool {
+        matches!(self.engine, Backend::Remote(_))
     }
 
     pub fn latency_samples(&self) -> usize {
@@ -953,6 +973,13 @@ impl Rack {
             seen: Default::default(),
         });
         Ok(())
+    }
+
+    /// Hay una ventana de edición de algún plugin abierta ahora mismo (local o en proceso aparte):
+    /// al abrirla, el foco se va a esa ventana y la principal de Rustbeat lo pierde, así que
+    /// «Cierre automático» no debe confundir eso con que el usuario se ha ido a otro programa.
+    pub fn has_open_window(&self) -> bool {
+        self.window.is_some() || self.vst_window.is_some() || self.remote_gui.is_some()
     }
 
     pub fn close_window(&mut self) {
