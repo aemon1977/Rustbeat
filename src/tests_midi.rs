@@ -200,6 +200,8 @@ fn input_monitoring_uses_selected_physical_channels_and_the_insert_effects() {
         }
         let mut core = AudioCore::new(44100.0, project);
         core.handle_command(AudioCommand::SetMonitor(Some(Box::new(reader))));
+        // El monitorizado en directo solo suena durante una toma real.
+        core.handle_command(AudioCommand::MarkRecording(1));
         let mut l = vec![0.0; 512];
         let mut r = l.clone();
         core.render_block(&mut l, &mut r);
@@ -411,8 +413,8 @@ fn virtual_app_monitor_record_transition_preserves_takes_and_releases_the_input(
     assert!(app.recorder.is_none());
     std::thread::sleep(std::time::Duration::from_millis(450));
     assert!(
-        app.audio.telemetry.peak(1).0 > 0.01,
-        "la entrada debe oírse en el inserto monitorizado"
+        app.audio.telemetry.peak(1).0 <= 0.01,
+        "armado pero sin grabar: el monitorizado no debe sonar, solo medir nivel"
     );
     app.start_audio_take();
     assert!(app.monitor_input.is_none());
@@ -427,6 +429,10 @@ fn virtual_app_monitor_record_transition_preserves_takes_and_releases_the_input(
     assert!(
         marker.is_some_and(|m| Some(m.token) == take.alignment_token),
         "la salida debe marcar el inicio de esta toma"
+    );
+    assert!(
+        app.audio.telemetry.peak(1).0 > 0.01,
+        "grabando de verdad: el monitorizado sí debe oírse en el inserto"
     );
     app.finish_audio_take();
     assert!(app.recorder.is_none());
