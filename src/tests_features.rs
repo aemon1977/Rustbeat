@@ -3334,6 +3334,160 @@ fn multithread_generators_does_not_silence_a_single_isolated_plugin() {
     unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
 }
 
+/// Con "manda todo al pool" (truco de prueba: ignora si el efecto es un plugin aislado o no, para
+/// poder probar el mecanismo de reparto en sí con efectos nativos deterministas) el resultado debe
+/// ser exactamente igual al de siempre en serie, muchas veces seguidas: cualquier carrera entre
+/// hilos saldría como una diferencia, por pequeña que fuera.
+#[test]
+fn multithread_mixer_matches_serial_rendering_exactly() {
+    let mut p = ProjectState::new_empty();
+    p.loop_mode = LoopMode::Song;
+    p.bpm = 120.0;
+    p.metronome_enabled = false;
+    p.playlist_clips.clear();
+    for (track, hz) in [(1usize, 220.0), (2, 330.0), (3, 440.0), (4, 550.0)] {
+        let name = format!("s{track}");
+        p.samples.insert(name.clone(), Arc::new(tone(2.0, hz)));
+        assert!(p.add_audio_clip(&name, 0.0, track));
+    }
+    p.mixer_tracks[1].effects.push(crate::model::MixerEffect::new(1, EffectType::Delay));
+    p.mixer_tracks[2].effects.push(crate::model::MixerEffect::new(2, EffectType::Reverb));
+    p.mixer_tracks[3].eq_bands[0].gain_db = 6.0;
+    p.mixer_tracks[1].pan = -0.3;
+    p.mixer_tracks[2].pan = 0.3;
+    p.mixer_tracks[1].sidechain = Some((3, 0.8));
+    p.mixer_tracks[1].sends = vec![(5, 0.6)];
+    p.mixer_tracks[2].sends = vec![(5, 0.4)];
+    p.mixer_tracks[5].delay_ms = 5.0;
+
+    let run = |pool: bool| {
+        let mut core = AudioCore::new(44100.0, p.clone());
+        core.multithread_mixer = pool;
+        core.force_pool_all = pool;
+        if pool {
+            core.generator_pool = Some(crate::parallel::WorkerPool::new(4, || {}));
+        }
+        core.handle_command(AudioCommand::Play);
+        let frames = 44100 * 2;
+        let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        let sizes = [100usize, 512, 37, 256, 64, 1];
+        let (mut offset, mut i) = (0, 0);
+        while offset < frames {
+            let n = sizes[i % sizes.len()].min(frames - offset);
+            core.render_block(&mut l[offset..offset + n], &mut r[offset..offset + n]);
+            offset += n;
+            i += 1;
+        }
+        let dispatches = core.pool_dispatch_count.load(std::sync::atomic::Ordering::Relaxed);
+        (l, r, dispatches)
+    };
+
+    for _ in 0..20 {
+        let (serial_l, serial_r, serial_dispatches) = run(false);
+        let (pooled_l, pooled_r, pooled_dispatches) = run(true);
+        assert_eq!(serial_dispatches, 0);
+        assert!(pooled_dispatches > 0, "la prueba tiene que llegar de verdad al pool");
+        assert_eq!(serial_l, pooled_l, "canal izquierdo distinto entre serie y pool");
+        assert_eq!(serial_r, pooled_r, "canal derecho distinto entre serie y pool");
+    }
+}
+
+/// Con dos efectos de Mezclador aislados de verdad (uno por pista), repartirlos entre hilos suena
+/// igual que pedirlos uno detrás de otro, y de verdad se llega al pool (no solo en teoría).
+#[test]
+fn multithread_mixer_isolated_effects_match_serial_and_reach_the_pool() {
+    own_process!(&["RoomReverb.clap"]);
+    let info = crate::clap_host::scan().into_iter().find(|p| p.name.contains("Room")).expect("falta Dragonfly Room Reverb");
+
+    let mut p = ProjectState::new_empty();
+    p.loop_mode = LoopMode::Song;
+    p.bpm = 120.0;
+    p.metronome_enabled = false;
+    p.playlist_clips.clear();
+    p.samples.insert("a".into(), Arc::new(tone(2.0, 220.0)));
+    p.samples.insert("b".into(), Arc::new(tone(2.0, 330.0)));
+    assert!(p.add_audio_clip("a", 0.0, 1));
+    assert!(p.add_audio_clip("b", 0.0, 2));
+    let fx1 = crate::clap_host::new_effect(101, &info, 44100.0).unwrap();
+    let fx2 = crate::clap_host::new_effect(102, &info, 44100.0).unwrap();
+    p.mixer_tracks[1].effects.push(fx1.clone());
+    p.mixer_tracks[2].effects.push(fx2.clone());
+
+    let run = |pool: bool| {
+        let mut core = AudioCore::new(44100.0, p.clone());
+        for fx in [&fx1, &fx2] {
+            let plugin = fx.plugin.clone().unwrap();
+            let (_control, audio, latency) = crate::remote::spawn_effect(&plugin, 44100.0).unwrap();
+            let processor = crate::clap_host::Processor::remote(&plugin.id, audio, latency);
+            core.handle_command(AudioCommand::AddPlugin(fx.id, Box::new(processor)));
+        }
+        core.multithread_mixer = pool;
+        if pool {
+            core.generator_pool = Some(crate::parallel::WorkerPool::new(3, || {}));
+        }
+        core.handle_command(AudioCommand::Play);
+        let out = render(&mut core, 44100 * 2);
+        let dispatches = core.pool_dispatch_count.load(std::sync::atomic::Ordering::Relaxed);
+        (out, dispatches)
+    };
+    let (serial, serial_dispatches) = run(false);
+    let (parallel, parallel_dispatches) = run(true);
+    assert!(energy(&serial) > 0.003, "deben sonar las dos pistas");
+    assert_eq!(serial_dispatches, 0);
+    assert!(parallel_dispatches > 0, "la prueba tiene que llegar de verdad al pool");
+    let worst = serial.iter().zip(&parallel).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-5, "diferencia entre serie y pool: {worst}");
+}
+
+/// Si uno de los dos efectos aislados de la tanda muere a mitad de render, el audio sigue siendo
+/// finito y la otra pista (con su propio proceso, aparte) sigue sonando.
+#[test]
+fn multithread_mixer_survives_an_isolated_effect_crash() {
+    own_process!(&["RoomReverb.clap"]);
+    let info = crate::clap_host::scan().into_iter().find(|p| p.name.contains("Room")).expect("falta Dragonfly Room Reverb");
+
+    let mut p = ProjectState::new_empty();
+    p.loop_mode = LoopMode::Song;
+    p.bpm = 120.0;
+    p.metronome_enabled = false;
+    p.playlist_clips.clear();
+    p.samples.insert("a".into(), Arc::new(tone(3.0, 220.0)));
+    p.samples.insert("b".into(), Arc::new(tone(3.0, 330.0)));
+    assert!(p.add_audio_clip("a", 0.0, 1));
+    assert!(p.add_audio_clip("b", 0.0, 2));
+    let fx1 = crate::clap_host::new_effect(201, &info, 44100.0).unwrap();
+    let fx2 = crate::clap_host::new_effect(202, &info, 44100.0).unwrap();
+    p.mixer_tracks[1].effects.push(fx1.clone());
+    p.mixer_tracks[2].effects.push(fx2.clone());
+
+    let mut core = AudioCore::new(44100.0, p);
+    let plugin1 = fx1.plugin.clone().unwrap();
+    let (mut control1, audio1, latency1) = crate::remote::spawn_effect(&plugin1, 44100.0).unwrap();
+    core.handle_command(AudioCommand::AddPlugin(
+        fx1.id,
+        Box::new(crate::clap_host::Processor::remote(&plugin1.id, audio1, latency1)),
+    ));
+    let plugin2 = fx2.plugin.clone().unwrap();
+    let (_control2, audio2, latency2) = crate::remote::spawn_effect(&plugin2, 44100.0).unwrap();
+    core.handle_command(AudioCommand::AddPlugin(
+        fx2.id,
+        Box::new(crate::clap_host::Processor::remote(&plugin2.id, audio2, latency2)),
+    ));
+    core.multithread_mixer = true;
+    core.generator_pool = Some(crate::parallel::WorkerPool::new(3, || {}));
+    core.handle_command(AudioCommand::Play);
+
+    let before = render(&mut core, 44100);
+    assert!(energy(&before) > 0.003, "deben sonar las dos pistas antes de matar nada");
+    assert!(core.pool_dispatch_count.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+    control1.kill_for_test();
+    let after = render(&mut core, 44100);
+    assert!(after.iter().all(|v| v.is_finite()), "la caída de un efecto no debe dejar basura en el audio");
+    // la pista 2 (su propio proceso, aparte) debe seguir sonando
+    assert!(energy(&after) > 0.003, "la pista con el proceso vivo debe seguir sonando tras matar al otro");
+}
+
 /// Un efecto VST3 en proceso aparte suena igual que dentro; ventana y estado pasan por el hijo.
 #[test]
 fn isolated_vst3_effect_matches_in_process_and_survives_kill() {

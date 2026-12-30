@@ -15,8 +15,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 /// Envoltorio para compartir un puntero entre hilos: `*mut T` no es `Sync` por defecto, pero aquí
 /// es seguro siempre que cada valor de `i` se entregue a un único hilo una sola vez mientras el
 /// puntero esté vivo (lo garantiza quien construye el `SyncPtr`, no el tipo en sí).
-#[derive(Clone, Copy)]
 struct SyncPtr<T>(*mut T);
+// A mano en vez de `#[derive(Clone, Copy)]`: el derive añadiría `T: Copy`, que un `*mut T`
+// no necesita (copiar un puntero no copia lo que señala).
+impl<T> Clone for SyncPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncPtr<T> {}
 unsafe impl<T: Send> Sync for SyncPtr<T> {}
 unsafe impl<T: Send> Send for SyncPtr<T> {}
 impl<T> SyncPtr<T> {
@@ -411,15 +418,41 @@ pub struct AudioCore {
     /// `generator_pool` en vez de uno detrás de otro. Por defecto `false`: así se ha comportado
     /// siempre Rustbeat, esto solo lo hace activable.
     pub multithread_generators: bool,
+    /// Reparte entre hilos las pistas del Mezclador de una misma tanda (`routing.levels`) cuyos
+    /// efectos están todos en un plugin aislado (en otro proceso): esas llamadas se bloquean
+    /// esperando su propio socket, así que varias a la vez de verdad solapan esa espera. Las
+    /// pistas con algún efecto nativo o en este mismo proceso siguen en el hilo de audio, igual
+    /// que toda la tanda si no llega a haber al menos dos pistas así. Por defecto `false`: así se
+    /// ha comportado siempre Rustbeat, esto solo lo hace activable.
+    pub multithread_mixer: bool,
     /// `None` fuera del motor de audio real (p. ej. en tests que construyen `AudioCore` a mano):
     /// sin él, `render_instruments` simplemente no reparte nada y procesa en serie. `pub(crate)`
-    /// para que los tests puedan activarlo sin pasar por `output_stream`.
+    /// para que los tests puedan activarlo sin pasar por `output_stream`. La reparten tanto
+    /// `multithread_generators` como `multithread_mixer`: no hace falta un pool por cada uno.
     pub(crate) generator_pool: Option<crate::parallel::WorkerPool>,
     /// Puntero a cada plugin de efecto en uso (`self.plugins`), para no tener que repartir un
     /// `&mut HashMap` entre hilos. Se vacía y se rellena de nuevo en cada trozo de 64 muestras
     /// (`Vec`/`HashMap::clear` conserva la reserva, así que no hay asignación en el hilo de audio
     /// salvo la primera vez que crece).
     plugin_ptrs: std::collections::HashMap<u64, SyncPtr<crate::clap_host::Processor>>,
+    /// Scratch reutilizable de `render_block`, para repartir una tanda (`routing.levels`) entre
+    /// las pistas que de verdad se pueden mandar al pool y las que se quedan en el hilo de audio,
+    /// sin reservar un `Vec` nuevo en cada tanda de cada trozo.
+    pooled_scratch: Vec<usize>,
+    local_scratch: Vec<usize>,
+    /// Ids de plugin ya vistos en la tanda actual: si el mismo id aparece en dos pistas de la
+    /// misma tanda (no debería, cada efecto tiene el suyo, pero un proyecto corrupto podría
+    /// lograrlo), las dos se mandan al hilo de audio en vez de arriesgarse a que dos hilos usen el
+    /// mismo `Processor` a la vez.
+    level_plugin_ids: Vec<u64>,
+    /// Solo para pruebas: manda al pool toda pista con al menos dos en su tanda, tenga o no un
+    /// plugin aislado, para poder probar el mecanismo de reparto en sí con efectos nativos
+    /// (deterministas, sin depender de un plugin de verdad). `pub(crate)` como `generator_pool`.
+    pub(crate) force_pool_all: bool,
+    /// Solo para pruebas: cuántas veces se ha llegado a llamar de verdad a `WorkerPool::for_each`
+    /// para el Mezclador en esta sesión, para comprobar que una prueba de verdad llega al pool en
+    /// vez de quedarse siempre en la parte en serie.
+    pub(crate) pool_dispatch_count: std::sync::atomic::AtomicUsize,
 }
 
 impl AudioCore {
@@ -499,8 +532,14 @@ impl AudioCore {
             reset_plugins_on_transport: false,
             play_truncated_notes_on_transport: false,
             multithread_generators: false,
+            multithread_mixer: false,
             generator_pool: None,
             plugin_ptrs: std::collections::HashMap::new(),
+            pooled_scratch: Vec::new(),
+            local_scratch: Vec::new(),
+            level_plugin_ids: Vec::new(),
+            force_pool_all: false,
+            pool_dispatch_count: std::sync::atomic::AtomicUsize::new(0),
         };
         core.sync_mixer_fx();
         core.tempo_map = build_tempo_map(&core.project);
@@ -2156,47 +2195,163 @@ impl AudioCore {
             self.plugin_ptrs.clear();
             self.plugin_ptrs
                 .extend(self.plugins.iter_mut().map(|(&id, p)| (id, SyncPtr(p.as_mut() as *mut _))));
-            for ordered in 0..self.routing.order.len() {
-                let idx = self.routing.order[ordered];
-                // Se tira de los envíos entrantes de golpe, una vez por pista (no en cada una de sus
-                // 64 muestras): `incoming[idx]` respeta el mismo orden relativo que `order`, así que
-                // la suma da el mismo resultado en coma flotante que recorrerlo muestra a muestra.
-                for &from in &self.routing.incoming[idx] {
-                    if let Some(buf) = self.compensation.edge_buf(from, idx) {
-                        let buf = *buf;
-                        for frame_i in 0..chunk {
-                            self.track_scratch[idx].input[frame_i][0] += buf[frame_i][0];
-                            self.track_scratch[idx].input[frame_i][1] += buf[frame_i][1];
+            // Fijos para todo el trozo: ninguno cambia de tanda a tanda dentro de él.
+            let stems_base = self.stems.as_mut().map(|v| SyncPtr(v.as_mut_ptr()));
+            let analyzer_track = self.analyzer_track;
+            let analyzer_ring_ptr = SyncPtr(&mut self.analyzer_ring as *mut Vec<f32>);
+            let analyzer_pos_ptr = SyncPtr(&mut self.analyzer_pos as *mut usize);
+            for level in 0..self.routing.levels.len() {
+                // Se tira de los envíos entrantes de golpe, una vez por pista de la tanda (no en
+                // cada una de sus 64 muestras): `incoming[idx]` respeta el mismo orden relativo
+                // que `order`, así que la suma da el mismo resultado en coma flotante que
+                // recorrerlo muestra a muestra. Una tanda solo recibe de tandas anteriores (ya
+                // terminadas), nunca de la suya: por eso es seguro hacerlo antes de repartir nada.
+                for &idx in &self.routing.levels[level] {
+                    for &from in &self.routing.incoming[idx] {
+                        if let Some(buf) = self.compensation.edge_buf(from, idx) {
+                            let buf = *buf;
+                            for frame_i in 0..chunk {
+                                self.track_scratch[idx].input[frame_i][0] += buf[frame_i][0];
+                                self.track_scratch[idx].input[frame_i][1] += buf[frame_i][1];
+                            }
                         }
                     }
                 }
-                let analyzer = if idx == self.analyzer_track {
-                    Some((&mut self.analyzer_ring, &mut self.analyzer_pos))
+
+                // Una pista va al pool solo si tiene al menos un plugin activo y todos los que
+                // tiene son aislados (en otro proceso, bloqueados esperando su propio socket: por
+                // eso merece la pena solaparlos). Con algún efecto nativo o en este mismo proceso,
+                // o si su id de plugin se repite en otra pista de la tanda, se queda en el hilo de
+                // audio, igual que toda la tanda sin al menos dos pistas así que repartir.
+                self.pooled_scratch.clear();
+                self.local_scratch.clear();
+                self.level_plugin_ids.clear();
+                if self.multithread_mixer && self.generator_pool.is_some() && self.stems.is_none() {
+                    for &idx in &self.routing.levels[level] {
+                        for fx_cfg in &self.project.mixer_tracks[idx].effects {
+                            if fx_cfg.enabled
+                                && fx_cfg.plugin.is_some()
+                                && self.plugin_ptrs.contains_key(&fx_cfg.id)
+                            {
+                                self.level_plugin_ids.push(fx_cfg.id);
+                            }
+                        }
+                    }
+                    for &idx in &self.routing.levels[level] {
+                        let track = &self.project.mixer_tracks[idx];
+                        let mut has_plugin = false;
+                        let mut poolable = true;
+                        for fx_cfg in &track.effects {
+                            if !fx_cfg.enabled || fx_cfg.plugin.is_none() {
+                                continue;
+                            }
+                            let Some(&SyncPtr(p)) = self.plugin_ptrs.get(&fx_cfg.id) else {
+                                continue;
+                            };
+                            // SAFETY: todavía en serie, antes de repartir nada entre hilos, y solo
+                            // se lee (`plugin_id`/`is_remote`): no hay ningún hilo tocando el
+                            // plugin a la vez.
+                            if unsafe { &(*p).plugin_id } != &fx_cfg.plugin.as_ref().unwrap().id {
+                                continue;
+                            }
+                            has_plugin = true;
+                            let unique = self
+                                .level_plugin_ids
+                                .iter()
+                                .filter(|&&id| id == fx_cfg.id)
+                                .count()
+                                == 1;
+                            if !unique || !unsafe { (*p).is_remote() } {
+                                poolable = false;
+                            }
+                        }
+                        if self.force_pool_all || (has_plugin && poolable) {
+                            self.pooled_scratch.push(idx);
+                        } else {
+                            self.local_scratch.push(idx);
+                        }
+                    }
                 } else {
-                    None
+                    self.local_scratch.extend_from_slice(&self.routing.levels[level]);
+                }
+                if self.pooled_scratch.len() < 2 {
+                    self.local_scratch.extend(self.pooled_scratch.drain(..));
+                }
+
+                // Punteros disjuntos a lo que cada pista toca en exclusiva: permiten llamar a
+                // `process_track` desde cualquier hilo del pool sin un `&mut self` compartido.
+                let scratch_base = SyncPtr(self.track_scratch.as_mut_ptr());
+                let eq_base = SyncPtr(self.track_eq.as_mut_ptr());
+                let fx_base = SyncPtr(self.mixer_fx.as_mut_ptr());
+                let master_base = SyncPtr(self.compensation.master.as_mut_ptr());
+                let user_delay_base = SyncPtr(self.user_delay.as_mut_ptr());
+                let user_delay_send_base = SyncPtr(self.user_delay_send.as_mut_ptr());
+                let edges_base = SyncPtr(self.compensation.edges.as_mut_ptr());
+                let mixer_tracks = &self.project.mixer_tracks;
+                let duck_snapshot = &self.duck_snapshot;
+                let plugin_ptrs = &self.plugin_ptrs;
+                let sample_rate = self.sample_rate;
+                let user_extra = self.user_extra;
+                let stem_offset = self.stem_offset;
+                let run = |idx: usize| {
+                    // SAFETY: `idx` solo se entrega una vez por tanda, a un único hilo a la vez
+                    // (el pool no vuelve de `for_each` hasta que todos han terminado, y la parte
+                    // en serie de abajo solo llama con los índices que no se mandaron al pool):
+                    // cada `&mut` de aquí es exclusivo mientras dura esta llamada.
+                    let analyzer = if idx == analyzer_track {
+                        Some((
+                            unsafe { &mut *analyzer_ring_ptr.get(0) },
+                            unsafe { &mut *analyzer_pos_ptr.get(0) },
+                        ))
+                    } else {
+                        None
+                    };
+                    let stem = stems_base.map(|p| unsafe { &mut *p.get(idx) });
+                    process_track(
+                        idx,
+                        &mixer_tracks[idx],
+                        any_mixer_solo,
+                        sample_rate,
+                        user_extra,
+                        chunk,
+                        offset,
+                        stem_offset,
+                        duck_snapshot,
+                        unsafe { &mut *scratch_base.get(idx) },
+                        unsafe { &mut *eq_base.get(idx) },
+                        unsafe { &mut *fx_base.get(idx) },
+                        plugin_ptrs,
+                        unsafe { &mut *master_base.get(idx) },
+                        unsafe { &mut *user_delay_base.get(idx) },
+                        unsafe { &mut *user_delay_send_base.get(idx) },
+                        unsafe { &mut *edges_base.get(idx) },
+                        stem,
+                        analyzer,
+                    );
                 };
-                let stem = self.stems.as_mut().map(|v| &mut v[idx]);
-                process_track(
-                    idx,
-                    &self.project.mixer_tracks[idx],
-                    any_mixer_solo,
-                    self.sample_rate,
-                    self.user_extra,
-                    chunk,
-                    offset,
-                    self.stem_offset,
-                    &self.duck_snapshot,
-                    &mut self.track_scratch[idx],
-                    &mut self.track_eq[idx],
-                    &mut self.mixer_fx[idx],
-                    &self.plugin_ptrs,
-                    &mut self.compensation.master[idx],
-                    &mut self.user_delay[idx],
-                    &mut self.user_delay_send[idx],
-                    &mut self.compensation.edges[idx],
-                    stem,
-                    analyzer,
-                );
+                if !self.pooled_scratch.is_empty() {
+                    // Ya comprobado arriba: solo se llega aquí con pool de verdad y al menos dos
+                    // pistas que mandarle.
+                    let pool = self.generator_pool.as_ref().unwrap();
+                    let pooled = &self.pooled_scratch;
+                    self.pool_dispatch_count.fetch_add(1, Ordering::Relaxed);
+                    if !pool.for_each(pooled.len(), |i| run(pooled[i])) {
+                        // Un plugin aislado entró en pánico: silencia justo lo que esta tanda iba
+                        // a dejar a medias (sus salidas y sus envíos salientes), no el resto del
+                        // trozo, que ya se procesó o se procesará bien en su propia llamada.
+                        for &idx in pooled {
+                            self.track_scratch[idx].main[..chunk].fill([0.0; 2]);
+                            self.track_scratch[idx].peak = [0.0; 2];
+                            self.track_scratch[idx].active = false;
+                            for (_, _, buf) in self.compensation.edges[idx].iter_mut() {
+                                buf[..chunk].fill([0.0; 2]);
+                            }
+                        }
+                    }
+                }
+                for &idx in &self.local_scratch {
+                    run(idx);
+                }
             }
 
             // Pasada final, en serie: suma lo que cada pista dejó en su `main` al Maestro o a su
