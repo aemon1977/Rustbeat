@@ -12,6 +12,22 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
+/// Envoltorio para compartir un puntero entre hilos: `*mut T` no es `Sync` por defecto, pero aquí
+/// es seguro siempre que cada valor de `i` se entregue a un único hilo una sola vez mientras el
+/// puntero esté vivo (lo garantiza quien construye el `SyncPtr`, no el tipo en sí).
+#[derive(Clone, Copy)]
+struct SyncPtr<T>(*mut T);
+unsafe impl<T: Send> Sync for SyncPtr<T> {}
+unsafe impl<T: Send> Send for SyncPtr<T> {}
+impl<T> SyncPtr<T> {
+    // Un método en vez de leer el campo `.0` directamente: así la captura precisa de la clausura
+    // (edición 2021) agarra todo `SyncPtr` (que sí es `Sync`) en vez de desenvolverlo hasta el
+    // `*mut T` de dentro (que no lo es).
+    unsafe fn get(&self, i: usize) -> *mut T {
+        unsafe { self.0.add(i) }
+    }
+}
+
 pub enum AudioCommand {
     /// Instrumento CLAP para el canal indicado
     AddInstrument(String, Box<crate::instrument::HostedInstrument>),
@@ -399,6 +415,11 @@ pub struct AudioCore {
     /// sin él, `render_instruments` simplemente no reparte nada y procesa en serie. `pub(crate)`
     /// para que los tests puedan activarlo sin pasar por `output_stream`.
     pub(crate) generator_pool: Option<crate::parallel::WorkerPool>,
+    /// Puntero a cada plugin de efecto en uso (`self.plugins`), para no tener que repartir un
+    /// `&mut HashMap` entre hilos. Se vacía y se rellena de nuevo en cada trozo de 64 muestras
+    /// (`Vec`/`HashMap::clear` conserva la reserva, así que no hay asignación en el hilo de audio
+    /// salvo la primera vez que crece).
+    plugin_ptrs: std::collections::HashMap<u64, SyncPtr<crate::clap_host::Processor>>,
 }
 
 impl AudioCore {
@@ -479,6 +500,7 @@ impl AudioCore {
             play_truncated_notes_on_transport: false,
             multithread_generators: false,
             generator_pool: None,
+            plugin_ptrs: std::collections::HashMap::new(),
         };
         core.sync_mixer_fx();
         core.tempo_map = build_tempo_map(&core.project);
@@ -1601,19 +1623,6 @@ impl AudioCore {
         };
         if self.multithread_generators {
             if let Some(pool) = &self.generator_pool {
-                // Envoltorio para poder compartir el puntero entre hilos: `*mut T` no es `Sync`
-                // por defecto, pero aquí es seguro porque cada índice 0..n se entrega a un único
-                // hilo una sola vez (ver la nota de SAFETY de abajo).
-                struct SyncPtr<T>(*mut T);
-                unsafe impl<T> Sync for SyncPtr<T> {}
-                impl<T> SyncPtr<T> {
-                    // Un método en vez de leer el campo `.0` directamente: así la captura precisa
-                    // de la clausura (edición 2021) agarra todo `SyncPtr` (que sí es `Sync`) en
-                    // vez de desenvolverlo hasta el `*mut T` de dentro (que no lo es).
-                    unsafe fn get(&self, i: usize) -> *mut T {
-                        unsafe { self.0.add(i) }
-                    }
-                }
                 let base = SyncPtr(pending.as_mut_ptr());
                 let n = pending.len();
                 pool.for_each(n, |idx| {
@@ -2141,15 +2150,12 @@ impl AudioCore {
             // ninguna pista toca el estado de otra, que es lo que permitiría, más adelante, repartir
             // esta fase entre varios hilos sin que se pisen entre sí.
             // Una única pasada por el mapa de plugins (segura: cada entrada es disjunta de las
-            // demás) para sacar un puntero por plugin antes de repartir nada entre pistas. En serie
-            // (como se llama hoy) esto es solo un cambio de mecanismo; es lo que hace falta para
-            // que, más adelante, un hilo del pool pueda usar su plugin sin un `&mut HashMap`
-            // compartido con los demás hilos.
-            let plugin_ptrs: std::collections::HashMap<u64, *mut crate::clap_host::Processor> = self
-                .plugins
-                .iter_mut()
-                .map(|(&id, p)| (id, p.as_mut() as *mut _))
-                .collect();
+            // demás) para sacar un puntero por plugin antes de repartir nada entre pistas: así un
+            // hilo del pool puede usar el suyo sin un `&mut HashMap` compartido con los demás.
+            // `clear` conserva la reserva: no hay asignación aquí salvo la primera vez que crece.
+            self.plugin_ptrs.clear();
+            self.plugin_ptrs
+                .extend(self.plugins.iter_mut().map(|(&id, p)| (id, SyncPtr(p.as_mut() as *mut _))));
             for ordered in 0..self.routing.order.len() {
                 let idx = self.routing.order[ordered];
                 // Se tira de los envíos entrantes de golpe, una vez por pista (no en cada una de sus
@@ -2183,7 +2189,7 @@ impl AudioCore {
                     &mut self.track_scratch[idx],
                     &mut self.track_eq[idx],
                     &mut self.mixer_fx[idx],
-                    &plugin_ptrs,
+                    &self.plugin_ptrs,
                     &mut self.compensation.master[idx],
                     &mut self.user_delay[idx],
                     &mut self.user_delay_send[idx],
@@ -2236,7 +2242,11 @@ impl AudioCore {
                     if let Some(fx_list) = self.mixer_fx.first_mut() {
                         for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
                             if let Some(fx_cfg) = master.effects.get(fx_idx) {
-                                let plugin = self.plugins.get_mut(&fx_cfg.id).map(|b| &mut **b);
+                                let plugin = if fx_cfg.enabled && fx_cfg.plugin.is_some() {
+                                    self.plugins.get_mut(&fx_cfg.id).map(|b| &mut **b)
+                                } else {
+                                    None
+                                };
                                 (ml, mr) = apply_effect(
                                     inst,
                                     plugin,
@@ -2763,7 +2773,7 @@ fn process_track(
     scratch: &mut TrackScratch,
     eq: &mut crate::eq::ParamEqDsp,
     fx_list: &mut [(u64, EffectDspInstance)],
-    plugin_ptrs: &std::collections::HashMap<u64, *mut crate::clap_host::Processor>,
+    plugin_ptrs: &std::collections::HashMap<u64, SyncPtr<crate::clap_host::Processor>>,
     master_delay: &mut crate::routing::StereoDelay,
     user_delay: &mut crate::routing::StereoDelay,
     user_delay_send: &mut crate::routing::StereoDelay,
@@ -2802,12 +2812,18 @@ fn process_track(
         }
         for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
             if let Some(fx_cfg) = track.effects.get(fx_idx) {
-                // SAFETY: `plugin_ptrs` sale de una única pasada por `self.plugins.iter_mut()`
-                // antes de repartir nada, así que cada puntero es exclusivo de su entrada en el
-                // mapa. En serie (como se llama hoy) nunca hay dos usos a la vez del mismo id; en
-                // el reparto real entre hilos (pendiente) habrá que forzar al hilo principal
-                // cualquier pista cuyo id de plugin se repita en otra del mismo lote.
-                let plugin = plugin_ptrs.get(&fx_cfg.id).map(|&p| unsafe { &mut *p });
+                // Solo se busca en el mapa cuando de verdad hay un plugin que mirar: para un
+                // efecto nativo (sin plugin) sería un hash de más en cada muestra.
+                let plugin = if fx_cfg.enabled && fx_cfg.plugin.is_some() {
+                    // SAFETY: `plugin_ptrs` sale de una única pasada por `self.plugins.iter_mut()`
+                    // antes de repartir nada, así que cada puntero es exclusivo de su entrada en
+                    // el mapa. En serie (como se llama hoy) nunca hay dos usos a la vez del mismo
+                    // id; en el reparto real entre hilos habrá que forzar al hilo principal
+                    // cualquier pista cuyo id de plugin se repita en otra del mismo lote.
+                    plugin_ptrs.get(&fx_cfg.id).map(|p| unsafe { &mut *p.0 })
+                } else {
+                    None
+                };
                 (l, r) = apply_effect(inst, plugin, l, r, fx_cfg, sample_rate);
             }
         }
