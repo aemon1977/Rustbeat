@@ -3130,11 +3130,12 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     core.multithread_generators = multithread_generators;
     core.multithread_mixer = multithread_mixer;
     if multithread_generators || multithread_mixer {
-        // Entre 3 y 8 hilos según núcleos reales: cubre tanto los pocos plugins aislados de los
-        // generadores como, si también está activo, el reparto por tandas del Mezclador, sin
-        // pasarse de hilos compitiendo por CPU con el propio hilo de audio.
-        let threads = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).clamp(3, 8);
-        core.generator_pool = Some(crate::parallel::WorkerPool::new(threads, move || {
+        // 3 hilos: de sobra para los pocos plugins aislados que suele haber a la vez (generadores
+        // o pistas del Mezclador), sin pasarse de hilos compitiendo por CPU con el propio hilo de
+        // audio. `for_each` despierta todos los hilos del pool en cada tanda aunque haya menos
+        // trabajo que hilos (ver `parallel.rs`), así que subir este número sin medirlo con tandas
+        // de verdad grandes solo añade despertares de más.
+        core.generator_pool = Some(crate::parallel::WorkerPool::new(3, move || {
             apply_audio_thread_priority(priority_level);
         }));
     }
