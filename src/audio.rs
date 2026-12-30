@@ -2140,6 +2140,16 @@ impl AudioCore {
             // hasta `idx` para sumar en el mismo orden en que el origen habría empujado antes. Así
             // ninguna pista toca el estado de otra, que es lo que permitiría, más adelante, repartir
             // esta fase entre varios hilos sin que se pisen entre sí.
+            // Una única pasada por el mapa de plugins (segura: cada entrada es disjunta de las
+            // demás) para sacar un puntero por plugin antes de repartir nada entre pistas. En serie
+            // (como se llama hoy) esto es solo un cambio de mecanismo; es lo que hace falta para
+            // que, más adelante, un hilo del pool pueda usar su plugin sin un `&mut HashMap`
+            // compartido con los demás hilos.
+            let plugin_ptrs: std::collections::HashMap<u64, *mut crate::clap_host::Processor> = self
+                .plugins
+                .iter_mut()
+                .map(|(&id, p)| (id, p.as_mut() as *mut _))
+                .collect();
             for ordered in 0..self.routing.order.len() {
                 let idx = self.routing.order[ordered];
                 // Se tira de los envíos entrantes de golpe, una vez por pista (no en cada una de sus
@@ -2154,119 +2164,33 @@ impl AudioCore {
                         }
                     }
                 }
-                for frame_i in 0..chunk {
-                    let [mut l, mut r] = self.track_scratch[idx].input[frame_i];
-                    if idx == self.analyzer_track
-                        && l == 0.0
-                        && r == 0.0
-                        && self.mixer_fx[idx].is_empty()
-                    {
-                        self.push_analyzer(0.0);
-                    }
-                    // pista sin señal ni efectos (las colas de reverb/delay necesitan seguir): nada que hacer
-                    if l == 0.0
-                        && r == 0.0
-                        && self.mixer_fx[idx].is_empty()
-                        && !self.compensation.master[idx].has_pending()
-                        && !self.user_delay[idx].has_pending()
-                        && !self.user_delay_send[idx].has_pending()
-                        && self
-                            .project
-                            .mixer_tracks[idx]
-                            .sends
-                            .iter()
-                            .all(|&(to, _)| !self.compensation.edge(idx, to).is_some_and(|d| d.has_pending()))
-                    {
-                        continue;
-                    }
-                    self.track_scratch[idx].active = true;
-
-                    if let Some(track) = self.project.mixer_tracks.get(idx) {
-                        if track.eq_bands.iter().any(|b| !b.is_flat()) {
-                            (l, r) = self.track_eq[idx].process(l, r, &track.eq_bands, self.sample_rate);
-                        }
-                        if let Some(fx_list) = self.mixer_fx.get_mut(idx) {
-                            for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
-                                if let Some(fx_cfg) = track.effects.get(fx_idx) {
-                                    (l, r) = apply_effect(
-                                        inst,
-                                        &mut self.plugins,
-                                        l,
-                                        r,
-                                        fx_cfg,
-                                        self.sample_rate,
-                                    );
-                                }
-                            }
-                        }
-
-                        if idx == self.analyzer_track {
-                            self.analyzer_ring[self.analyzer_pos] = (l + r) * 0.5;
-                            self.analyzer_pos = (self.analyzer_pos + 1) % self.analyzer_ring.len();
-                        }
-
-                        // Stereo Width (Mid/Side) + Phase Invert
-                        let mid = (l + r) * 0.5;
-                        let side = (l - r) * 0.5 * track.stereo_width.clamp(0.0, 2.0);
-                        let phase = if track.invert_phase { -1.0 } else { 1.0 };
-                        let sl = (mid + side) * phase;
-                        let sr = (mid - side) * phase;
-
-                        let pan_ang =
-                            (track.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
-                        let gain_l = pan_ang.cos() * std::f32::consts::SQRT_2;
-                        let gain_r = pan_ang.sin() * std::f32::consts::SQRT_2;
-                        let muted = track.muted || (any_mixer_solo && !track.solo);
-                        let mut vol = if muted { 0.0 } else { track.volume };
-                        if let Some((from, amount)) = track.sidechain {
-                            if from != idx && from < MIXER_TRACKS {
-                                vol *= 1.0
-                                    - amount.clamp(0.0, 1.0) * (self.duck_snapshot[frame_i][from] * 2.5).min(1.0);
-                            }
-                        }
-
-                        let out_tr_l = sl * gain_l * vol;
-                        let out_tr_r = sr * gain_r * vol;
-
-                        self.track_scratch[idx].peak[0] =
-                            self.track_scratch[idx].peak[0].max(out_tr_l.abs().min(1.5));
-                        self.track_scratch[idx].peak[1] =
-                            self.track_scratch[idx].peak[1].max(out_tr_r.abs().min(1.5));
-
-                        let aligned = self.compensation.master[idx].process([out_tr_l, out_tr_r]);
-                        let user_frames = ((track.delay_ms.clamp(-1000.0, 1000.0) * 0.001 * self.sample_rate) as i64 + self.user_extra as i64).max(0) as usize;
-                        self.user_delay[idx].set_length(user_frames);
-                        let aligned = self.user_delay[idx].process(aligned);
-                        self.user_delay_send[idx].set_length(user_frames);
-                        let send_out = self.user_delay_send[idx].process([out_tr_l, out_tr_r]);
-                        // El destino de `aligned` (salida directa o Maestro) se decide en la pasada
-                        // final, en serie: aquí solo se guarda, para que esta pista no toque ningún
-                        // estado compartido con otra.
-                        self.track_scratch[idx].main[frame_i] = aligned;
-                        if let Some(stems) = &mut self.stems {
-                            let at = self.stem_offset + offset + frame_i;
-                            if stems[idx].is_some() || out_tr_l != 0.0 || out_tr_r != 0.0 {
-                                let (left, right) = stems[idx].get_or_insert_with(Default::default);
-                                left.resize(at + 1, 0.0);
-                                right.resize(at + 1, 0.0);
-                                left[at] = aligned[0];
-                                right[at] = aligned[1];
-                            }
-                        }
-                        // Los envíos siguen el orden topológico y nunca realimentan una pista. Se
-                        // escriben en el propio buffer de salida del envío (que esta pista posee en
-                        // exclusiva); la pista destino los "tira" al principio de su propio turno.
-                        for &(to, level) in &track.sends {
-                            if self.routing.allows(idx, to) {
-                                if let Some((delay, buf)) = self.compensation.edge_mut(idx, to) {
-                                    let aligned = delay.process(send_out);
-                                    buf[frame_i][0] += aligned[0] * level;
-                                    buf[frame_i][1] += aligned[1] * level;
-                                }
-                            }
-                        }
-                    }
-                }
+                let analyzer = if idx == self.analyzer_track {
+                    Some((&mut self.analyzer_ring, &mut self.analyzer_pos))
+                } else {
+                    None
+                };
+                let stem = self.stems.as_mut().map(|v| &mut v[idx]);
+                process_track(
+                    idx,
+                    &self.project.mixer_tracks[idx],
+                    any_mixer_solo,
+                    self.sample_rate,
+                    self.user_extra,
+                    chunk,
+                    offset,
+                    self.stem_offset,
+                    &self.duck_snapshot,
+                    &mut self.track_scratch[idx],
+                    &mut self.track_eq[idx],
+                    &mut self.mixer_fx[idx],
+                    &plugin_ptrs,
+                    &mut self.compensation.master[idx],
+                    &mut self.user_delay[idx],
+                    &mut self.user_delay_send[idx],
+                    &mut self.compensation.edges[idx],
+                    stem,
+                    analyzer,
+                );
             }
 
             // Pasada final, en serie: suma lo que cada pista dejó en su `main` al Maestro o a su
@@ -2312,9 +2236,10 @@ impl AudioCore {
                     if let Some(fx_list) = self.mixer_fx.first_mut() {
                         for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
                             if let Some(fx_cfg) = master.effects.get(fx_idx) {
+                                let plugin = self.plugins.get_mut(&fx_cfg.id).map(|b| &mut **b);
                                 (ml, mr) = apply_effect(
                                     inst,
-                                    &mut self.plugins,
+                                    plugin,
                                     ml,
                                     mr,
                                     fx_cfg,
@@ -2799,20 +2724,154 @@ fn seconds_at(map: &[f64], step: f64) -> f64 {
     map[index] + (map[index + 1] - map[index]) * (step - index as f64)
 }
 
+/// `plugin` ya viene resuelto (buscado en el `HashMap` de plugins antes de llamar) para que esta
+/// función no necesite acceso directo al mapa: así sirve igual desde el hilo de audio en serie que,
+/// más adelante, desde un hilo del pool al que no se le puede dar un `&mut HashMap` compartido.
 fn apply_effect(
     instance: &mut EffectDspInstance,
-    plugins: &mut std::collections::HashMap<u64, Box<crate::clap_host::Processor>>,
+    plugin: Option<&mut crate::clap_host::Processor>,
     l: f32,
     r: f32,
     fx: &crate::model::MixerEffect,
     sample_rate: f32,
 ) -> (f32, f32) {
     match &fx.plugin {
-        Some(wanted) if fx.enabled => match plugins.get_mut(&fx.id) {
+        Some(wanted) if fx.enabled => match plugin {
             Some(p) if p.plugin_id == wanted.id => p.process(l, r, fx),
             _ => (l, r),
         },
         _ => instance.process(l, r, fx, sample_rate),
+    }
+}
+
+/// Procesa una pista del Mezclador durante un trozo entero de `chunk` muestras, a partir de lo que
+/// ya haya en `scratch.input` (lo propio más lo que le llegó por envío, ya sumado antes de llamar).
+/// Deja el resultado en `scratch.main`/`scratch.peak`/`scratch.active` y escribe sus propios envíos
+/// salientes en `edges`: no toca nada de otra pista ni del `HashMap` de plugins, así que se puede
+/// llamar desde cualquier hilo del pool, una pista a la vez (hoy todavía se llama en serie).
+#[allow(clippy::too_many_arguments)]
+fn process_track(
+    idx: usize,
+    track: &crate::model::MixerTrack,
+    any_mixer_solo: bool,
+    sample_rate: f32,
+    user_extra: usize,
+    chunk: usize,
+    offset: usize,
+    stem_offset: usize,
+    duck_snapshot: &[[f32; MIXER_TRACKS]],
+    scratch: &mut TrackScratch,
+    eq: &mut crate::eq::ParamEqDsp,
+    fx_list: &mut [(u64, EffectDspInstance)],
+    plugin_ptrs: &std::collections::HashMap<u64, *mut crate::clap_host::Processor>,
+    master_delay: &mut crate::routing::StereoDelay,
+    user_delay: &mut crate::routing::StereoDelay,
+    user_delay_send: &mut crate::routing::StereoDelay,
+    edges: &mut [(usize, crate::routing::StereoDelay, [[f32; 2]; 64])],
+    mut stem: Option<&mut Option<(Vec<f32>, Vec<f32>)>>,
+    mut analyzer: Option<(&mut Vec<f32>, &mut usize)>,
+) {
+    for frame_i in 0..chunk {
+        let [mut l, mut r] = scratch.input[frame_i];
+        if let Some((ring, pos)) = analyzer.as_mut() {
+            if l == 0.0 && r == 0.0 && fx_list.is_empty() {
+                ring[**pos] = 0.0;
+                **pos = (**pos + 1) % ring.len();
+            }
+        }
+        // pista sin señal ni efectos (las colas de reverb/delay necesitan seguir): nada que hacer
+        if l == 0.0
+            && r == 0.0
+            && fx_list.is_empty()
+            && !master_delay.has_pending()
+            && !user_delay.has_pending()
+            && !user_delay_send.has_pending()
+            && track.sends.iter().all(|&(to, _)| {
+                !edges
+                    .iter()
+                    .find(|(t, _, _)| *t == to)
+                    .is_some_and(|(_, d, _)| d.has_pending())
+            })
+        {
+            continue;
+        }
+        scratch.active = true;
+
+        if track.eq_bands.iter().any(|b| !b.is_flat()) {
+            (l, r) = eq.process(l, r, &track.eq_bands, sample_rate);
+        }
+        for (fx_idx, (_, inst)) in fx_list.iter_mut().enumerate() {
+            if let Some(fx_cfg) = track.effects.get(fx_idx) {
+                // SAFETY: `plugin_ptrs` sale de una única pasada por `self.plugins.iter_mut()`
+                // antes de repartir nada, así que cada puntero es exclusivo de su entrada en el
+                // mapa. En serie (como se llama hoy) nunca hay dos usos a la vez del mismo id; en
+                // el reparto real entre hilos (pendiente) habrá que forzar al hilo principal
+                // cualquier pista cuyo id de plugin se repita en otra del mismo lote.
+                let plugin = plugin_ptrs.get(&fx_cfg.id).map(|&p| unsafe { &mut *p });
+                (l, r) = apply_effect(inst, plugin, l, r, fx_cfg, sample_rate);
+            }
+        }
+
+        if let Some((ring, pos)) = analyzer.as_mut() {
+            ring[**pos] = (l + r) * 0.5;
+            **pos = (**pos + 1) % ring.len();
+        }
+
+        // Stereo Width (Mid/Side) + Phase Invert
+        let mid = (l + r) * 0.5;
+        let side = (l - r) * 0.5 * track.stereo_width.clamp(0.0, 2.0);
+        let phase = if track.invert_phase { -1.0 } else { 1.0 };
+        let sl = (mid + side) * phase;
+        let sr = (mid - side) * phase;
+
+        let pan_ang = (track.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
+        let gain_l = pan_ang.cos() * std::f32::consts::SQRT_2;
+        let gain_r = pan_ang.sin() * std::f32::consts::SQRT_2;
+        let muted = track.muted || (any_mixer_solo && !track.solo);
+        let mut vol = if muted { 0.0 } else { track.volume };
+        if let Some((from, amount)) = track.sidechain {
+            if from != idx && from < MIXER_TRACKS {
+                vol *= 1.0 - amount.clamp(0.0, 1.0) * (duck_snapshot[frame_i][from] * 2.5).min(1.0);
+            }
+        }
+
+        let out_tr_l = sl * gain_l * vol;
+        let out_tr_r = sr * gain_r * vol;
+
+        scratch.peak[0] = scratch.peak[0].max(out_tr_l.abs().min(1.5));
+        scratch.peak[1] = scratch.peak[1].max(out_tr_r.abs().min(1.5));
+
+        let aligned = master_delay.process([out_tr_l, out_tr_r]);
+        let user_frames = ((track.delay_ms.clamp(-1000.0, 1000.0) * 0.001 * sample_rate) as i64
+            + user_extra as i64)
+            .max(0) as usize;
+        user_delay.set_length(user_frames);
+        let aligned = user_delay.process(aligned);
+        user_delay_send.set_length(user_frames);
+        let send_out = user_delay_send.process([out_tr_l, out_tr_r]);
+        // El destino de `aligned` (salida directa o Maestro) se decide en la pasada final, en
+        // serie: aquí solo se guarda, para que esta pista no toque ningún estado compartido.
+        scratch.main[frame_i] = aligned;
+        if let Some(slot) = stem.as_mut() {
+            let at = stem_offset + offset + frame_i;
+            if slot.is_some() || out_tr_l != 0.0 || out_tr_r != 0.0 {
+                let (left, right) = slot.get_or_insert_with(Default::default);
+                left.resize(at + 1, 0.0);
+                right.resize(at + 1, 0.0);
+                left[at] = aligned[0];
+                right[at] = aligned[1];
+            }
+        }
+        // Los envíos siguen el orden topológico y nunca realimentan una pista (`edges` solo tiene
+        // entradas para los destinos permitidos). Se escriben en el propio buffer de salida del
+        // envío (que esta pista posee en exclusiva); la pista destino lo "tira" en su propio turno.
+        for &(to, level) in &track.sends {
+            if let Some((_, delay, buf)) = edges.iter_mut().find(|(t, _, _)| *t == to) {
+                let aligned = delay.process(send_out);
+                buf[frame_i][0] += aligned[0] * level;
+                buf[frame_i][1] += aligned[1] * level;
+            }
+        }
     }
 }
 
