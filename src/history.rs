@@ -10,11 +10,27 @@ pub struct History {
     baseline: ProjectState,
     /// Lo que hay en disco; `None` si nunca se ha guardado (p. ej. un autoguardado recuperado)
     saved: Option<ProjectState>,
+    /// Configurable desde Ajustes > General > Niveles de deshacer (ver `audio_settings::GeneralSettings`).
+    max_steps: usize,
 }
 
 impl History {
     pub fn new(project: &ProjectState) -> Self {
-        Self { undo: Vec::new(), redo: Vec::new(), baseline: project.clone(), saved: Some(project.clone()) }
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            baseline: project.clone(),
+            saved: Some(project.clone()),
+            max_steps: MAX_STEPS,
+        }
+    }
+
+    /// Aplica un límite nuevo, recortando ahora mismo los pasos más antiguos si ya se superaba.
+    pub fn set_max_steps(&mut self, max: usize) {
+        self.max_steps = max.max(1);
+        while self.undo.len() > self.max_steps {
+            self.undo.remove(0);
+        }
     }
 
     /// Registra un paso si el contenido cambió. Llamar al terminar cada gesto (no durante un arrastre).
@@ -23,7 +39,7 @@ impl History {
             return false;
         }
         self.undo.push(std::mem::replace(&mut self.baseline, project.clone()));
-        if self.undo.len() > MAX_STEPS {
+        if self.undo.len() > self.max_steps {
             self.undo.remove(0);
         }
         self.redo.clear();

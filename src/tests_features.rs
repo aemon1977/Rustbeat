@@ -1012,6 +1012,24 @@ fn undo_has_one_step_per_commit_and_tracks_unsaved_changes() {
 }
 
 #[test]
+fn lowering_undo_levels_trims_history_already_built_up() {
+    use crate::history::History;
+    let mut p = ProjectState::new_empty();
+    let mut h = History::new(&p);
+    for i in 0..5 {
+        p.markers.push((i as f32, "M".into()));
+        h.commit(&p);
+    }
+    assert!(h.can_undo());
+    h.set_max_steps(2);
+    // Los 3 pasos más antiguos se han descartado: solo caben los 2 últimos.
+    for _ in 0..2 {
+        assert!(h.undo(&mut p));
+    }
+    assert!(!h.undo(&mut p), "no debería quedar nada más que deshacer tras recortar a 2");
+}
+
+#[test]
 fn automation_playback_is_not_a_user_change() {
     use crate::history::History;
     let mut p = ProjectState::new_empty();
