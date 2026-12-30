@@ -334,10 +334,6 @@ impl Compensation {
         self.edges.get_mut(from)?.iter_mut().find(|(t, _, _)| *t == to).map(|(_, d, buf)| (d, buf))
     }
 
-    pub fn edge(&self, from: usize, to: usize) -> Option<&StereoDelay> {
-        self.edges.get(from)?.iter().find(|(t, _, _)| *t == to).map(|(_, d, _)| d)
-    }
-
     /// Solo el buffer de salida del envío `from -> to` del trozo actual (para que la pista de
     /// destino lo lea al "tirar" de sus envíos entrantes).
     pub fn edge_buf(&self, from: usize, to: usize) -> Option<&[[f32; 2]; 64]> {
