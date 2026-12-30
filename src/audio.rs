@@ -1765,25 +1765,32 @@ impl AudioCore {
                     .as_mut()
                     .and_then(|input| input.next(self.sample_rate))
                 {
-                    let selected = self.project.selected_mixer_track;
-                    let any_armed = self.project.mixer_tracks.iter().any(|t| t.record_input.is_some());
-                    for (i, track) in self
-                        .project
-                        .mixer_tracks
-                        .iter()
-                        .enumerate()
-                        .take(MIXER_TRACKS)
-                    {
-                        let global = self.monitor_all
-                            && if any_armed { track.record_input.is_some() } else { i == selected };
-                        if !track.input_monitor && !global {
-                            continue;
-                        }
-                        let left = track.record_input.unwrap_or(0) as usize;
-                        let right = if track.record_stereo { left + 1 } else { left };
-                        if left < frame.channels && right < frame.channels {
-                            bus_l[i] += frame.samples[left];
-                            bus_r[i] += frame.samples[right];
+                    // El monitorizado en directo solo suena mientras se graba de verdad: fuera de
+                    // una toma, armar o seleccionar una pista para "Escuchar entrada" no debe meter
+                    // ruido por los altavoces, solo sirve para comprobar niveles (level() en
+                    // input::Recorder, aparte de este bus). Seguimos leyendo `next()` igualmente
+                    // para no acumular la cola sin drenar.
+                    if self.recording_marker.is_some() {
+                        let selected = self.project.selected_mixer_track;
+                        let any_armed = self.project.mixer_tracks.iter().any(|t| t.record_input.is_some());
+                        for (i, track) in self
+                            .project
+                            .mixer_tracks
+                            .iter()
+                            .enumerate()
+                            .take(MIXER_TRACKS)
+                        {
+                            let global = self.monitor_all
+                                && if any_armed { track.record_input.is_some() } else { i == selected };
+                            if !track.input_monitor && !global {
+                                continue;
+                            }
+                            let left = track.record_input.unwrap_or(0) as usize;
+                            let right = if track.record_stereo { left + 1 } else { left };
+                            if left < frame.channels && right < frame.channels {
+                                bus_l[i] += frame.samples[left];
+                                bus_r[i] += frame.samples[right];
+                            }
                         }
                     }
                 }
