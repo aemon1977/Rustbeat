@@ -243,6 +243,16 @@ impl FlRustStudioApp {
         self.live_midi = settings;
     }
 
+    /// Aplica en caliente lo que sí tiene motor detrás en la pestaña General (ver
+    /// `audio_settings::GeneralSettings`): se llama tanto al arrancar como cuando el diálogo
+    /// avisa de un cambio (`Dialog::take_general_changed`).
+    fn apply_general_settings(&mut self, ctx: &egui::Context, settings: &audio_settings::GeneralSettings) {
+        self.history.set_max_steps(settings.undo_levels as usize);
+        ctx.set_zoom_factor(settings.ui_scale_percent as f32 / 100.0);
+        ctx.style_mut(|s| s.animation_time = if settings.animations_enabled { 6.0 / 60.0 } else { 0.0 });
+        ctx.options_mut(|o| o.input_options.line_scroll_speed = settings.scroll_speed);
+    }
+
     /// Tras un cierre inesperado: abre el autoguardado más reciente y avisa
     fn recover_after_crash(&mut self) {
         let blocked = guard::blocked();
@@ -259,8 +269,10 @@ impl FlRustStudioApp {
     }
 
     fn start_session() -> Self {
-        // Una canción nueva empieza sin efectos; la demo sigue en PLANTILLAS.
-        let project = ProjectState::new_empty();
+        let general_settings = audio_settings::Settings::load().general;
+        // Qué plantilla arranca (Ajustes > General > Proyecto de arranque); "Vacío" por defecto,
+        // que es como ha arrancado siempre Rustbeat.
+        let project = ProjectState::preset_project(&general_settings.startup_project);
         let audio = AudioEngineHandle::start(project.clone());
         let midi = input::MidiHub::new(audio.tx.clone());
         Self {
@@ -285,7 +297,7 @@ impl FlRustStudioApp {
             external_sync_status: "Inactivo".into(),
             master_sync: None,
             project_info_open: false,
-            guide_open: !audio_settings::Settings::load().guide_seen,
+            guide_open: general_settings.show_guide_on_startup || !audio_settings::Settings::load().guide_seen,
             about_open: false,
             license_open: false,
             license_input: String::new(),
@@ -301,7 +313,11 @@ impl FlRustStudioApp {
             project_path: None,
             recent: files::load_recent(&files::config_dir()),
             autosaves: files::list_autosaves(&files::config_dir()),
-            history: history::History::new(&project),
+            history: {
+                let mut h = history::History::new(&project);
+                h.set_max_steps(general_settings.undo_levels as usize);
+                h
+            },
             check_changes: false,
             last_wheel: None,
             confirm: None,
@@ -328,7 +344,7 @@ impl FlRustStudioApp {
             piano_roll_state: PianoRollUiState::default(),
             playlist_state: PlaylistUiState::default(),
             expanded_fx_id: None,
-            typing_piano: true,
+            typing_piano: general_settings.typing_priority_by_default,
             recording: false,
             held_piano_keys: HashMap::new(),
             hint: String::new(),
@@ -364,6 +380,7 @@ impl FlRustStudioApp {
         self.project = project;
         self.project_path = path;
         self.history = history::History::new(&self.project);
+        self.history.set_max_steps(audio_settings::Settings::load().general.undo_levels as usize);
         self.last_autosaved = None;
     }
 
@@ -1777,6 +1794,7 @@ impl eframe::App for FlRustStudioApp {
         // se queda puesto una vez aplicado.
         if !self.theme_applied {
             apply_fl_theme(ctx);
+            self.apply_general_settings(ctx, &audio_settings::Settings::load().general);
             self.theme_applied = true;
         }
         #[cfg(debug_assertions)]
@@ -1878,6 +1896,14 @@ impl eframe::App for FlRustStudioApp {
         {
             let settings = audio_settings::Settings::load().midi;
             self.apply_live_midi_settings(settings);
+        }
+        if self
+            .audio_settings
+            .as_mut()
+            .is_some_and(|d| d.take_general_changed())
+        {
+            let settings = audio_settings::Settings::load().general;
+            self.apply_general_settings(ctx, &settings);
         }
 
         let is_playing = self
