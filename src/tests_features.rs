@@ -3404,8 +3404,8 @@ fn multithread_mixer_isolated_effects_match_serial_and_reach_the_pool() {
     p.bpm = 120.0;
     p.metronome_enabled = false;
     p.playlist_clips.clear();
-    p.samples.insert("a".into(), Arc::new(tone(2.0, 220.0)));
-    p.samples.insert("b".into(), Arc::new(tone(2.0, 330.0)));
+    p.samples.insert("a".into(), Arc::new(tone(1.0, 220.0)));
+    p.samples.insert("b".into(), Arc::new(tone(1.0, 330.0)));
     assert!(p.add_audio_clip("a", 0.0, 1));
     assert!(p.add_audio_clip("b", 0.0, 2));
     let fx1 = crate::clap_host::new_effect(101, &info, 44100.0).unwrap();
@@ -3455,8 +3455,13 @@ fn multithread_mixer_isolated_effects_match_serial_and_reach_the_pool() {
     assert!(parallel_dispatches > 0, "la prueba tiene que llegar de verdad al pool");
     let worst = serial.iter().zip(&parallel).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-5, "diferencia entre serie y pool: {worst}");
-    let vs_dry = serial.iter().zip(&dry).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    assert!(vs_dry > 1e-3, "la reverberación aislada no se nota: ¿de verdad se está procesando?");
+    // comparar la señal entera contra la seca no sirve: el propio retardo que añade el plugin
+    // (`latency_samples`) ya desplaza la onda lo bastante como para superar cualquier margen
+    // razonable, incluso con el proceso muerto. En vez de eso, se mide la cola después de que el
+    // clip de 1 s termine: sin reverberación de verdad ahí no debería quedar nada sonando.
+    let tail = |v: &[f32]| energy(&v[(44100 * 11 / 10)..(44100 * 19 / 10)]);
+    assert!(tail(&dry) < 1e-4, "no debería quedar nada sonando tras el clip sin efecto");
+    assert!(tail(&serial) > 1e-3, "la cola de la reverberación aislada no se nota: ¿de verdad se está procesando?");
 }
 
 /// Si uno de los dos efectos aislados de la tanda muere a mitad de render, el audio sigue siendo
@@ -3471,14 +3476,23 @@ fn multithread_mixer_survives_an_isolated_effect_crash() {
     p.bpm = 120.0;
     p.metronome_enabled = false;
     p.playlist_clips.clear();
-    p.samples.insert("a".into(), Arc::new(tone(3.0, 220.0)));
-    p.samples.insert("b".into(), Arc::new(tone(3.0, 330.0)));
+    // Los clips terminan justo cuando se mata la pista 1 (ver más abajo): así, si la pista 2
+    // muriera también, su reserva en seco no tendría nada que dejar pasar y «after» se quedaría
+    // en silencio en vez de seguir sonando por casualidad.
+    p.samples.insert("a".into(), Arc::new(tone(1.0, 220.0)));
+    p.samples.insert("b".into(), Arc::new(tone(1.0, 330.0)));
     assert!(p.add_audio_clip("a", 0.0, 1));
     assert!(p.add_audio_clip("b", 0.0, 2));
     let fx1 = crate::clap_host::new_effect(201, &info, 44100.0).unwrap();
     let fx2 = crate::clap_host::new_effect(202, &info, 44100.0).unwrap();
     p.mixer_tracks[1].effects.push(fx1.clone());
     p.mixer_tracks[2].effects.push(fx2.clone());
+    // La pista 1 (la que se va a matar) no llega al Maestro: así lo que se mida en «after» es
+    // solo lo que produce la pista 2, con su propio proceso aparte. Si se leyera la mezcla
+    // completa, el paso de la pista 1 a seco al fallar deja un golpe breve (~2000 muestras) al
+    // fallar el plugin, indistinguible de una cola de reverberación real y de parecida magnitud
+    // tanto si la pista 2 sigue viva como si también hubiera muerto: no sirve para demostrar nada.
+    p.mixer_tracks[1].route_to_master = false;
 
     let mut core = AudioCore::new(44100.0, p);
     let plugin1 = fx1.plugin.clone().unwrap();
@@ -3498,14 +3512,24 @@ fn multithread_mixer_survives_an_isolated_effect_crash() {
     core.handle_command(AudioCommand::Play);
 
     let before = render(&mut core, 44100);
-    assert!(energy(&before) > 0.003, "deben sonar las dos pistas antes de matar nada");
+    // `before` solo lleva la pista 2 (la 1 no va al Maestro), pero las dos se procesan: lo
+    // confirma `pool_dispatch_count`, no la energía de esta mezcla.
+    assert!(energy(&before) > 0.003, "la pista 2 debe sonar antes de matar nada");
     assert!(core.pool_dispatch_count.load(std::sync::atomic::Ordering::Relaxed) > 0);
 
     control1.kill_for_test();
     let after = render(&mut core, 44100);
     assert!(after.iter().all(|v| v.is_finite()), "la caída de un efecto no debe dejar basura en el audio");
-    // la pista 2 (su propio proceso, aparte) debe seguir sonando
-    assert!(energy(&after) > 0.003, "la pista con el proceso vivo debe seguir sonando tras matar al otro");
+    // Al fallar un plugin remoto, el propio cambio de retardo de la reserva en seco dentro de
+    // `Processor::run` deja un golpe breve (bajo 5000 muestras, ~113 ms) en lo que vaya por esa
+    // pista, con o sin señal de entrada detrás: medir el silencio entero de «after» no distingue
+    // una pista 2 viva de una muerta (las dos pasan de 0.003 con solo ese golpe). Pasado ese
+    // margen, sin ningún golpe de por medio, lo único que puede seguir sonando es la cola de
+    // reverberación de verdad de la pista 2.
+    assert!(
+        energy(&after[5000..]) > 5e-4,
+        "la cola de reverberación de la pista 2, con su propio proceso aparte, debe seguir sonando tras matar al otro"
+    );
 }
 
 /// Un efecto VST3 en proceso aparte suena igual que dentro; ventana y estado pasan por el hijo.
