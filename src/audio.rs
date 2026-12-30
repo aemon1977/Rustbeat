@@ -254,6 +254,28 @@ struct LiveMidiRoute {
     sounding_note: i32,
 }
 
+/// Ver el campo `track_scratch` de `AudioCore`. `peak` y `active` se acumulan en la fase B (una
+/// pista por hilo, si no se tocara nunca `peaks_l`/`peaks_r` directamente ahí: eso sí se pisaría
+/// entre pistas) y se vuelcan a `peaks_l`/`peaks_r` y a `direct_used` en una pasada final en serie.
+#[derive(Clone, Copy)]
+struct TrackScratch {
+    input: [[f32; 2]; 64],
+    main: [[f32; 2]; 64],
+    peak: [f32; 2],
+    active: bool,
+}
+
+impl Default for TrackScratch {
+    fn default() -> Self {
+        Self {
+            input: [[0.0; 2]; 64],
+            main: [[0.0; 2]; 64],
+            peak: [0.0; 2],
+            active: false,
+        }
+    }
+}
+
 pub struct AudioCore {
     pub sample_rate: f32,
     pub playing: bool,
@@ -336,11 +358,12 @@ pub struct AudioCore {
     analyzer_ring: Vec<f32>,
     analyzer_pos: usize,
     duck_env: [f32; MIXER_TRACKS],
-    /// Entrada de cada pista del Mezclador en el trozo actual (generadores + instrumentos + clips
-    /// + monitorizado), indexado `[muestra][pista]`: reservado una vez, se reescribe en cada trozo
-    /// de 64 muestras en vez de usar un array de pila que se pisaba muestra a muestra.
-    track_in_l: Vec<[f32; MIXER_TRACKS]>,
-    track_in_r: Vec<[f32; MIXER_TRACKS]>,
+    /// Por pista del Mezclador, en el trozo actual: `input` es lo que entra (generadores propios +
+    /// lo que "tira" de sus envíos entrantes, antes de EQ/efectos/pan/volumen) y `main` es lo que
+    /// sale ya procesada, lista para que una pasada final la sume al Maestro o a su salida directa.
+    /// Cada pista solo escribe su propio `TrackScratch`, nunca el de otra: es lo que permite,
+    /// más adelante, repartir pistas entre hilos sin que se pisen entre sí.
+    track_scratch: Vec<TrackScratch>,
     /// Copia de `duck_env` en cada muestra del trozo actual: el sidechain lee el valor de la
     /// muestra que le toca, no el último que quedó tras procesar todas las pistas.
     duck_snapshot: Vec<[f32; MIXER_TRACKS]>,
@@ -441,8 +464,7 @@ impl AudioCore {
             analyzer_ring: vec![0.0; crate::eq::SPECTRUM_SIZE],
             analyzer_pos: 0,
             duck_env: [0.0; MIXER_TRACKS],
-            track_in_l: vec![[0.0; MIXER_TRACKS]; 64],
-            track_in_r: vec![[0.0; MIXER_TRACKS]; 64],
+            track_scratch: vec![TrackScratch::default(); MIXER_TRACKS],
             duck_snapshot: vec![[0.0; MIXER_TRACKS]; 64],
             peaks_l: [0.0; MIXER_TRACKS],
             peaks_r: [0.0; MIXER_TRACKS],
@@ -1976,52 +1998,58 @@ impl AudioCore {
             self.render_instruments(chunk);
 
             // Fase A: generadores propios (voces, clips, entrada monitorizada) hacia la entrada de
-            // cada pista del Mezclador, por bloques de 64 muestras en vez de un array que se pisa
-            // muestra a muestra. Esto es lo único que permitiría, más adelante, procesar varias
-            // pistas del Mezclador en hilos distintos (fase B) sin que se pisen entre sí.
-            for row in &mut self.track_in_l[..chunk] {
-                row.fill(0.0);
+            // cada pista del Mezclador. Usa un array local por muestra (como antes de introducir
+            // `track_scratch`), porque `mix_audio_clips` necesita `&mut [f32; MIXER_TRACKS]`
+            // completo; al final de cada muestra se copia a `track_scratch[pista].input[frame_i]`.
+            for ts in &mut self.track_scratch {
+                ts.main[..chunk].fill([0.0; 2]);
+                ts.peak = [0.0; 2];
+                ts.active = false;
             }
-            for row in &mut self.track_in_r[..chunk] {
-                row.fill(0.0);
+            for row in &mut self.compensation.edges {
+                for (_, _, buf) in row.iter_mut() {
+                    buf[..chunk].fill([0.0; 2]);
+                }
             }
 
             for frame_i in 0..chunk {
+                let mut bus_l = [0.0f32; MIXER_TRACKS];
+                let mut bus_r = [0.0f32; MIXER_TRACKS];
                 for v in &mut self.synth_voices {
                     let (l, r) = v.next_sample(self.sample_rate);
                     let idx = v.mixer_track.min(MAX_INSERT);
-                    self.track_in_l[frame_i][idx] += l;
-                    self.track_in_r[frame_i][idx] += r;
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
                 }
                 for v in &mut self.fm_voices {
                     let (l, r) = v.next_sample(self.sample_rate);
                     let idx = v.mixer_track.min(MAX_INSERT);
-                    self.track_in_l[frame_i][idx] += l;
-                    self.track_in_r[frame_i][idx] += r;
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
                 }
                 for v in &mut self.drum_voices {
                     let (l, r) = v.next_sample(self.sample_rate);
                     let idx = v.mixer_track.min(MAX_INSERT);
-                    self.track_in_l[frame_i][idx] += l;
-                    self.track_in_r[frame_i][idx] += r;
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
                 }
                 for v in &mut self.sampler_voices {
                     let (l, r) = v.next_sample(self.sample_rate);
                     let idx = v.mixer_track.min(MAX_INSERT);
-                    self.track_in_l[frame_i][idx] += l;
-                    self.track_in_r[frame_i][idx] += r;
+                    bus_l[idx] += l;
+                    bus_r[idx] += r;
                 }
                 if let Some(v) = &mut self.preview {
                     let (l, r) = v.next_sample(self.sample_rate);
                     let track = self.preview_track.min(MIXER_TRACKS - 1);
-                    self.track_in_l[frame_i][track] += l * self.preview_gain;
-                    self.track_in_r[frame_i][track] += r * self.preview_gain;
+                    bus_l[track] += l * self.preview_gain;
+                    bus_r[track] += r * self.preview_gain;
                 }
                 for v in &mut self.metronome_voices {
                     let (l, r) = v.next_sample(self.sample_rate);
                     let track = self.metronome_track.min(MIXER_TRACKS - 1);
-                    self.track_in_l[frame_i][track] += l;
-                    self.track_in_r[frame_i][track] += r;
+                    bus_l[track] += l;
+                    bus_r[track] += r;
                 }
 
                 if self.playing && self.project.loop_mode == LoopMode::Song {
@@ -2029,13 +2057,7 @@ impl AudioCore {
                     if step >= loop_end {
                         step = loop_start + (step - loop_end) % loop_span;
                     }
-                    mix_audio_clips(
-                        &self.project,
-                        &self.tempo_map,
-                        step,
-                        &mut self.track_in_l[frame_i],
-                        &mut self.track_in_r[frame_i],
-                    );
+                    mix_audio_clips(&self.project, &self.tempo_map, step, &mut bus_l, &mut bus_r);
                 }
 
                 if let Some(frame) = self
@@ -2066,8 +2088,8 @@ impl AudioCore {
                             let left = track.record_input.unwrap_or(0) as usize;
                             let right = if track.record_stereo { left + 1 } else { left };
                             if left < frame.channels && right < frame.channels {
-                                self.track_in_l[frame_i][i] += frame.samples[left];
-                                self.track_in_r[frame_i][i] += frame.samples[right];
+                                bus_l[i] += frame.samples[left];
+                                bus_r[i] += frame.samples[right];
                             }
                         }
                     }
@@ -2075,48 +2097,65 @@ impl AudioCore {
 
                 // Primero se alinean los generadores locales; después, las entradas de cada bus.
                 for i in 0..MIXER_TRACKS {
-                    let v = self.compensation.native[i].process([self.track_in_l[frame_i][i], self.track_in_r[frame_i][i]]);
-                    self.track_in_l[frame_i][i] = v[0];
-                    self.track_in_r[frame_i][i] = v[1];
+                    let v = self.compensation.native[i].process([bus_l[i], bus_r[i]]);
+                    bus_l[i] = v[0];
+                    bus_r[i] = v[1];
                 }
                 for (track, gain, audio) in &self.instrument_mix {
-                    self.track_in_l[frame_i][*track] += audio[0][frame_i] * gain[0];
-                    self.track_in_r[frame_i][*track] += audio[1][frame_i] * gain[1];
+                    bus_l[*track] += audio[0][frame_i] * gain[0];
+                    bus_r[*track] += audio[1][frame_i] * gain[1];
                 }
                 for i in 0..MIXER_TRACKS {
-                    let v = self.compensation.direct[i].process([self.track_in_l[frame_i][i], self.track_in_r[frame_i][i]]);
-                    self.track_in_l[frame_i][i] = v[0];
-                    self.track_in_r[frame_i][i] = v[1];
+                    let v = self.compensation.direct[i].process([bus_l[i], bus_r[i]]);
+                    bus_l[i] = v[0];
+                    bus_r[i] = v[1];
                 }
 
                 // lo que va directo al Maestro (sin inserto) también espera, como el resto de pistas
-                let v = self.user_delay_bus0.process([self.track_in_l[frame_i][0], self.track_in_r[frame_i][0]]);
-                self.track_in_l[frame_i][0] = v[0];
-                self.track_in_r[frame_i][0] = v[1];
+                let v = self.user_delay_bus0.process([bus_l[0], bus_r[0]]);
+                bus_l[0] = v[0];
+                bus_r[0] = v[1];
 
                 // Señal de disparo del sidechain: lo que entra en cada pista, antes de FX y envíos.
                 // Se guarda una copia por muestra (`duck_snapshot`): la fase B ya no comparte el
                 // mismo paso de muestra que esto, así que no puede leer `duck_env` según se escribe.
-                let keys: [f32; MIXER_TRACKS] = std::array::from_fn(|i| {
-                    self.track_in_l[frame_i][i].abs().max(self.track_in_r[frame_i][i].abs())
-                });
+                let keys: [f32; MIXER_TRACKS] =
+                    std::array::from_fn(|i| bus_l[i].abs().max(bus_r[i].abs()));
                 for (env, key) in self.duck_env.iter_mut().zip(keys) {
                     // ataque instantáneo, relajación ~120 ms
                     *env = key.max(*env * (1.0 - 1.0 / (0.12 * self.sample_rate)));
                 }
                 self.duck_snapshot[frame_i] = self.duck_env;
+
+                for i in 0..MIXER_TRACKS {
+                    self.track_scratch[i].input[frame_i] = [bus_l[i], bus_r[i]];
+                }
             }
 
             // Fase B: cada pista del Mezclador, de principio a fin de sus 64 muestras antes de
-            // pasar a la siguiente (antes: todas las pistas, muestra a muestra). Los envíos siguen
-            // escribiéndose directamente en la pista destino (`track_in_l[frame_i][to] += ...`):
-            // es seguro porque esta fase sigue siendo en serie, una pista detrás de otra en el
-            // mismo orden topológico de siempre (`self.routing.order`).
+            // pasar a la siguiente (antes: todas las pistas, muestra a muestra). Cada pista solo
+            // escribe su propio `track_scratch[idx]` y sus propios envíos salientes
+            // (`compensation.edges[idx]`): "tira" de lo que le entra por envío (en vez de que el
+            // origen lo "empuje" a un array compartido entre pistas), recorriendo `routing.order`
+            // hasta `idx` para sumar en el mismo orden en que el origen habría empujado antes. Así
+            // ninguna pista toca el estado de otra, que es lo que permitiría, más adelante, repartir
+            // esta fase entre varios hilos sin que se pisen entre sí.
             for ordered in 0..self.routing.order.len() {
                 let idx = self.routing.order[ordered];
+                // Se tira de los envíos entrantes de golpe, una vez por pista (no en cada una de sus
+                // 64 muestras): `incoming[idx]` respeta el mismo orden relativo que `order`, así que
+                // la suma da el mismo resultado en coma flotante que recorrerlo muestra a muestra.
+                for &from in &self.routing.incoming[idx] {
+                    if let Some(buf) = self.compensation.edge_buf(from, idx) {
+                        let buf = *buf;
+                        for frame_i in 0..chunk {
+                            self.track_scratch[idx].input[frame_i][0] += buf[frame_i][0];
+                            self.track_scratch[idx].input[frame_i][1] += buf[frame_i][1];
+                        }
+                    }
+                }
                 for frame_i in 0..chunk {
-                    let mut l = self.track_in_l[frame_i][idx];
-                    let mut r = self.track_in_r[frame_i][idx];
+                    let [mut l, mut r] = self.track_scratch[idx].input[frame_i];
                     if idx == self.analyzer_track
                         && l == 0.0
                         && r == 0.0
@@ -2140,6 +2179,7 @@ impl AudioCore {
                     {
                         continue;
                     }
+                    self.track_scratch[idx].active = true;
 
                     if let Some(track) = self.project.mixer_tracks.get(idx) {
                         if track.eq_bands.iter().any(|b| !b.is_flat()) {
@@ -2188,8 +2228,10 @@ impl AudioCore {
                         let out_tr_l = sl * gain_l * vol;
                         let out_tr_r = sr * gain_r * vol;
 
-                        self.peaks_l[idx] = self.peaks_l[idx].max(out_tr_l.abs().min(1.5));
-                        self.peaks_r[idx] = self.peaks_r[idx].max(out_tr_r.abs().min(1.5));
+                        self.track_scratch[idx].peak[0] =
+                            self.track_scratch[idx].peak[0].max(out_tr_l.abs().min(1.5));
+                        self.track_scratch[idx].peak[1] =
+                            self.track_scratch[idx].peak[1].max(out_tr_r.abs().min(1.5));
 
                         let aligned = self.compensation.master[idx].process([out_tr_l, out_tr_r]);
                         let user_frames = ((track.delay_ms.clamp(-1000.0, 1000.0) * 0.001 * self.sample_rate) as i64 + self.user_extra as i64).max(0) as usize;
@@ -2197,20 +2239,10 @@ impl AudioCore {
                         let aligned = self.user_delay[idx].process(aligned);
                         self.user_delay_send[idx].set_length(user_frames);
                         let send_out = self.user_delay_send[idx].process([out_tr_l, out_tr_r]);
-                        let direct_slot = track
-                            .output_pair
-                            .map(usize::from)
-                            .filter(|&p| self.direct_enabled && p < DIRECT_PAIRS && 2 * p + 1 < self.device_channels)
-                            .filter(|_| offset + frame_i < self.direct_out[0][0].len());
-                        if let Some(pair) = direct_slot {
-                            // salida directa al dispositivo: no pasa por el Maestro
-                            self.direct_used[pair] = true;
-                            self.direct_out[pair][0][offset + frame_i] += aligned[0];
-                            self.direct_out[pair][1][offset + frame_i] += aligned[1];
-                        } else if track.route_to_master {
-                            self.track_in_l[frame_i][0] += aligned[0];
-                            self.track_in_r[frame_i][0] += aligned[1];
-                        }
+                        // El destino de `aligned` (salida directa o Maestro) se decide en la pasada
+                        // final, en serie: aquí solo se guarda, para que esta pista no toque ningún
+                        // estado compartido con otra.
+                        self.track_scratch[idx].main[frame_i] = aligned;
                         if let Some(stems) = &mut self.stems {
                             let at = self.stem_offset + offset + frame_i;
                             if stems[idx].is_some() || out_tr_l != 0.0 || out_tr_r != 0.0 {
@@ -2221,26 +2253,58 @@ impl AudioCore {
                                 right[at] = aligned[1];
                             }
                         }
-                        // Los envíos siguen el orden topológico y nunca realimentan una pista.
+                        // Los envíos siguen el orden topológico y nunca realimentan una pista. Se
+                        // escriben en el propio buffer de salida del envío (que esta pista posee en
+                        // exclusiva); la pista destino los "tira" al principio de su propio turno.
                         for &(to, level) in &track.sends {
                             if self.routing.allows(idx, to) {
-                                let aligned = self
-                                    .compensation
-                                    .edge_mut(idx, to)
-                                    .map(|d| d.process(send_out))
-                                    .unwrap_or(send_out);
-                                self.track_in_l[frame_i][to] += aligned[0] * level;
-                                self.track_in_r[frame_i][to] += aligned[1] * level;
+                                if let Some((delay, buf)) = self.compensation.edge_mut(idx, to) {
+                                    let aligned = delay.process(send_out);
+                                    buf[frame_i][0] += aligned[0] * level;
+                                    buf[frame_i][1] += aligned[1] * level;
+                                }
                             }
                         }
                     }
                 }
             }
 
+            // Pasada final, en serie: suma lo que cada pista dejó en su `main` al Maestro o a su
+            // salida directa, y vuelca picos/`direct_used`. Es la única parte que toca los sumideros
+            // compartidos entre pistas, así que hace falta que siga siendo en serie aunque la fase B
+            // de arriba se reparta entre hilos.
+            for ordered in 0..self.routing.order.len() {
+                let idx = self.routing.order[ordered];
+                self.peaks_l[idx] = self.peaks_l[idx].max(self.track_scratch[idx].peak[0]);
+                self.peaks_r[idx] = self.peaks_r[idx].max(self.track_scratch[idx].peak[1]);
+                if !self.track_scratch[idx].active {
+                    continue;
+                }
+                let track = &self.project.mixer_tracks[idx];
+                let direct_pair = track
+                    .output_pair
+                    .map(usize::from)
+                    .filter(|&p| self.direct_enabled && p < DIRECT_PAIRS && 2 * p + 1 < self.device_channels);
+                let route_to_master = track.route_to_master;
+                for frame_i in 0..chunk {
+                    let aligned = self.track_scratch[idx].main[frame_i];
+                    let direct_slot = direct_pair.filter(|_| offset + frame_i < self.direct_out[0][0].len());
+                    if let Some(pair) = direct_slot {
+                        // salida directa al dispositivo: no pasa por el Maestro
+                        self.direct_used[pair] = true;
+                        self.direct_out[pair][0][offset + frame_i] += aligned[0];
+                        self.direct_out[pair][1][offset + frame_i] += aligned[1];
+                    } else if route_to_master {
+                        self.track_scratch[0].input[frame_i][0] += aligned[0];
+                        self.track_scratch[0].input[frame_i][1] += aligned[1];
+                    }
+                }
+            }
+
             // Fase C: bus Maestro, ya con todo lo que le llega de las pistas de la fase B.
             for frame_i in 0..chunk {
-                let mut ml = self.track_in_l[frame_i][0];
-                let mut mr = self.track_in_r[frame_i][0];
+                let mut ml = self.track_scratch[0].input[frame_i][0];
+                let mut mr = self.track_scratch[0].input[frame_i][1];
                 if let Some(master) = self.project.mixer_tracks.first() {
                     if master.eq_bands.iter().any(|b| !b.is_flat()) {
                         (ml, mr) = self.track_eq[0].process(ml, mr, &master.eq_bands, self.sample_rate);

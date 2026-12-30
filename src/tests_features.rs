@@ -324,6 +324,30 @@ fn send_feeds_later_insert() {
     assert!((level(p) - dry).abs() < 0.01);
 }
 
+/// Un envío añadido con el motor ya en marcha (no al crear `AudioCore`) debe sonar en el siguiente
+/// bloque: la configuración de retardos (`Compensation`) tiene que recalcularse para la pista
+/// destino, y no solo cuando el proyecto se crea.
+#[test]
+fn adding_a_send_while_running_is_heard_immediately() {
+    let mut p = clip_project();
+    p.mixer_tracks[1].volume = 1.0;
+    p.mixer_tracks[1].route_to_master = false;
+    let mut core = AudioCore::new(44100.0, p.clone());
+    core.handle_command(AudioCommand::Play);
+    assert_eq!(
+        energy(&render(&mut core, 8192)),
+        0.0,
+        "sin envío ni ruta al Maestro, no debe sonar nada"
+    );
+    let mut fed = p.clone();
+    fed.mixer_tracks[1].sends = vec![(2, 1.0)];
+    core.handle_command(AudioCommand::SyncProject(Box::new(fed)));
+    assert!(
+        energy(&render(&mut core, 8192)) > 0.0,
+        "el envío añadido con el motor en marcha debe sonar en el bloque siguiente"
+    );
+}
+
 #[test]
 fn sidechain_ducks_target() {
     let mut p = clip_project();
