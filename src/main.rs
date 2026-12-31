@@ -251,10 +251,13 @@ fn asio_shared_input() -> bool {
 /// contador de cuántas veces entra y cuántas veces termina el callback — para saber si el driver
 /// deja de llamarlo (entradas = salidas, estancado) o si se queda bloqueado dentro (entradas =
 /// salidas + 1).
-fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicU64>), String> {
+type ProbeErrors = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicU64>, ProbeErrors), String> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let entries = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let exits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let errors: ProbeErrors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let settings = audio_settings::Settings::load();
     let device = if let Some(name) = &settings.output_device {
         audio_settings::find_device(false, name, &settings)
@@ -268,6 +271,7 @@ fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic:
     }
     let channels = cfg.channels() as usize;
     let (e1, e2) = (entries.clone(), exits.clone());
+    let errors_cb = errors.clone();
     let stream = device
         .build_output_stream(
             cfg.into(),
@@ -276,13 +280,15 @@ fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic:
                 data.fill(0.0);
                 e2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             },
-            move |err| eprintln!("[sonda cruda] error de salida: {err}"),
+            // No solo `eprintln!`: en una sesión SSH sin terminal real el búfer de stderr puede no
+            // llegar a volcarse nunca. Aquí queda en una lista que la sonda imprime a mano.
+            move |err| errors_cb.lock().unwrap().push(err.to_string()),
             None,
         )
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     let _ = channels;
-    Ok((stream, entries, exits))
+    Ok((stream, entries, exits, errors))
 }
 
 fn asio_probe() {
@@ -307,7 +313,7 @@ fn asio_probe() {
     // --- A: salida cruda (sin motor de Rustbeat), sola, 5s ---
     line!("-- A: salida cruda sola, 5s --");
     match raw_output_probe() {
-        Ok((_stream, entries, exits)) => {
+        Ok((_stream, entries, exits, errors)) => {
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(500));
                 line!(
@@ -315,6 +321,9 @@ fn asio_probe() {
                     entries.load(Ordering::Relaxed),
                     exits.load(Ordering::Relaxed)
                 );
+                for e in errors.lock().unwrap().drain(..) {
+                    line!("[A] ERROR DE CALLBACK: {e}");
+                }
             }
 
             // --- D: con la salida cruda todavía sonando, abrir una entrada cruda también ---
