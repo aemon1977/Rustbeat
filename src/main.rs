@@ -247,6 +247,23 @@ fn is_window_focus_ours(main_focused: bool, foreground_is_ours: Option<bool>, ha
     }
 }
 
+/// Si `apply_live_midi_settings` debe recrear el hilo de sincronización maestra: cuando todavía
+/// no existe (al arrancar, `new()` le pasa una copia de los mismos ajustes que ya tiene en
+/// `live_midi`, así que comparar contra eso solo no bastaría) o cuando cambia alguno de los
+/// ajustes de los que depende. Lo demás (ajustes de MIDI que no tocan la sincronización) no debe
+/// cortar el hilo ni mandar "All notes off" sin motivo.
+fn master_sync_needs_rebuild(
+    current: &audio_settings::MidiSettings,
+    previous: &audio_settings::MidiSettings,
+    exists: bool,
+) -> bool {
+    !exists
+        || current.send_master_sync != previous.send_master_sync
+        || current.output_device != previous.output_device
+        || current.send_all_notes_off != previous.send_all_notes_off
+        || current.master_sync_offset_ms != previous.master_sync_offset_ms
+}
+
 impl FlRustStudioApp {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::start_session();
@@ -274,17 +291,24 @@ impl FlRustStudioApp {
             self.audio.send(AudioCommand::Panic);
             self.held_midi.clear();
         }
-        self.master_sync = None; // primero suelta el puerto anterior, si lo había
-        if settings.send_master_sync {
-            if let Some(device) = &settings.output_device {
-                self.master_sync = midi_sync::MasterSyncSender::start(
-                    device,
-                    self.audio.telemetry.clone(),
-                    settings.send_all_notes_off,
-                    settings.master_sync_offset_ms,
-                );
-                if self.master_sync.is_none() {
-                    self.hint = format!("No se pudo abrir «{device}» para la sincronización maestra MIDI.");
+        // Solo tocar el hilo de sincronización maestra cuando algo suyo cambia de verdad: esta
+        // función se llama también al arrancar (con una copia de los mismos ajustes que ya tiene,
+        // ver `new()`) y cada vez que se reinicia el audio, y recrear el hilo (con su "All notes
+        // off" si está activado) en esos casos sin que nada relevante cambiara cortaría una nota
+        // que estuviera sonando en el sintetizador externo sin motivo.
+        if master_sync_needs_rebuild(&settings, &self.live_midi, self.master_sync.is_some()) {
+            self.master_sync = None; // primero suelta el puerto anterior, si lo había
+            if settings.send_master_sync {
+                if let Some(device) = &settings.output_device {
+                    self.master_sync = midi_sync::MasterSyncSender::start(
+                        device,
+                        self.audio.telemetry.clone(),
+                        settings.send_all_notes_off,
+                        settings.master_sync_offset_ms,
+                    );
+                    if self.master_sync.is_none() {
+                        self.hint = format!("No se pudo abrir «{device}» para la sincronización maestra MIDI.");
+                    }
                 }
             }
         }
@@ -1803,6 +1827,11 @@ use egui::{Key, Modifiers};
         self.monitor_input = None;
         self.monitor_feed = None;
         self.monitor_failed = false;
+        // Suelta primero el hilo de sincronización maestra: lee de `self.audio.telemetry`, y el
+        // `AudioEngineHandle` de más abajo crea uno nuevo. Sin esto, con los ajustes de
+        // sincronización sin cambiar, `apply_live_midi_settings` no lo tocaría y se quedaría
+        // leyendo para siempre la telemetría del motor de audio ya muerto.
+        self.master_sync = None;
         self.audio.stop();
         self.audio = AudioEngineHandle::start(self.project.clone());
         let settings = audio_settings::Settings::load();
@@ -2866,6 +2895,32 @@ mod tests {
         // sí debe recuperarlo aunque esté soltado.
         assert!(is_window_focus_ours(false, Some(true), true, true));
         assert!(is_window_focus_ours(true, None, true, true));
+    }
+
+    #[test]
+    fn master_sync_rebuilds_only_when_it_does_not_exist_yet_or_a_relevant_setting_changes() {
+        let base = audio_settings::MidiSettings::default();
+        // Al arrancar `new()` pasa una copia de los mismos ajustes que ya hay en `live_midi`
+        // (ver comentario de la función): sin el hilo creado todavía, debe reconstruirlo igual.
+        assert!(master_sync_needs_rebuild(&base, &base, false));
+        // Ya existe y nada relevante cambió: no tocarlo.
+        assert!(!master_sync_needs_rebuild(&base, &base, true));
+        let mut changed = base.clone();
+        changed.send_master_sync = !base.send_master_sync;
+        assert!(master_sync_needs_rebuild(&changed, &base, true));
+        let mut changed = base.clone();
+        changed.output_device = Some("Otro puerto".into());
+        assert!(master_sync_needs_rebuild(&changed, &base, true));
+        let mut changed = base.clone();
+        changed.send_all_notes_off = !base.send_all_notes_off;
+        assert!(master_sync_needs_rebuild(&changed, &base, true));
+        let mut changed = base.clone();
+        changed.master_sync_offset_ms += 1.0;
+        assert!(master_sync_needs_rebuild(&changed, &base, true));
+        // Un ajuste de MIDI que no toca la sincronización maestra no debe recrear el hilo.
+        let mut unrelated = base.clone();
+        unrelated.velocity_curve = audio_settings::VelocityCurve::Hard;
+        assert!(!master_sync_needs_rebuild(&unrelated, &base, true));
     }
 
     #[test]
