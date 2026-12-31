@@ -348,15 +348,34 @@ fn raw_asio_probe(line: &mut dyn FnMut(&str)) {
     }
 }
 
-fn asio_probe() {
+/// Lee los contadores crudos del callback real del driver (ver `RAW_CALLBACK_ENTRIES`/`_EXITS` en
+/// el `asio-sys` vendorizado) — cuentan TODO lo que el driver dispara, sin que `cpal` ni nada de
+/// Rustbeat pueda filtrarlo. En plataformas sin `asio-sys` siempre son `(0, 0)`.
+fn raw_driver_counts() -> (u64, u64) {
+    #[cfg(all(windows, feature = "asio"))]
+    {
+        use std::sync::atomic::Ordering;
+        (
+            asio_sys::bindings::RAW_CALLBACK_ENTRIES.load(Ordering::Relaxed),
+            asio_sys::bindings::RAW_CALLBACK_EXITS.load(Ordering::Relaxed),
+        )
+    }
+    #[cfg(not(all(windows, feature = "asio")))]
+    (0, 0)
+}
+
+/// Cada modo corre SOLO, en su propio proceso (ver `scripts`/tarea programada que lo invoca varias
+/// veces seguidas): así ningún resto de un modo anterior (driver ya cargado, callbacks de cpal
+/// todavía registrados en el `BUFFER_CALLBACK` global de `asio-sys`) puede contaminar el siguiente.
+fn asio_probe(mode: String) {
     use std::io::Write;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     let log_path = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("asio_probe.log")))
-        .unwrap_or_else(|| "asio_probe.log".into());
-    let mut log = std::fs::File::create(&log_path).expect("no se pudo crear asio_probe.log");
+        .and_then(|p| p.parent().map(|d| d.join(format!("asio_probe_{mode}.log"))))
+        .unwrap_or_else(|| format!("asio_probe_{mode}.log").into());
+    let mut log = std::fs::File::create(&log_path).expect("no se pudo crear el log de la sonda");
     macro_rules! line {
         ($($arg:tt)*) => {{
             let s = format!($($arg)*);
@@ -364,78 +383,100 @@ fn asio_probe() {
             let _ = writeln!(log, "{s}");
         }};
     }
-    line!("=== asio-probe ===");
+    line!("=== asio-probe modo={mode} ===");
     line!("asio_shared_input() = {}", asio_shared_input());
 
-    // --- A: salida cruda (sin motor de Rustbeat), sola, 5s ---
-    line!("-- A: salida cruda sola, 5s --");
-    match raw_output_probe() {
-        Ok((_stream, entries, exits, errors)) => {
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(500));
-                line!(
-                    "[A] entradas={} salidas={}",
-                    entries.load(Ordering::Relaxed),
-                    exits.load(Ordering::Relaxed)
-                );
-                for e in errors.lock().unwrap().drain(..) {
-                    line!("[A] ERROR DE CALLBACK: {e}");
-                }
-            }
-
-            // --- D: con la salida cruda todavía sonando, abrir una entrada cruda también ---
-            line!("-- D: abriendo entrada cruda con la salida cruda ya sonando --");
-            match input::Recorder::start_with_monitor(None, true) {
-                Ok(rec) => {
-                    for _ in 0..10 {
-                        std::thread::sleep(Duration::from_millis(500));
-                        line!(
-                            "[D] entradas_salida={} salidas_salida={}, nivel_entrada={:.4}, perdidos={}",
-                            entries.load(Ordering::Relaxed),
-                            exits.load(Ordering::Relaxed),
-                            rec.level(),
-                            rec.dropped_now()
-                        );
+    match mode.as_str() {
+        // A0: salida cruda sola, con los contadores crudos del driver además del cierre cpal.
+        "a0" => match raw_output_probe() {
+            Ok((_stream, entries, exits, errors)) => {
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let (raw_e, raw_x) = raw_driver_counts();
+                    line!(
+                        "[A0] cierre_cpal: entradas={} salidas={} | driver_crudo: entradas={} salidas={}",
+                        entries.load(Ordering::Relaxed),
+                        exits.load(Ordering::Relaxed),
+                        raw_e,
+                        raw_x
+                    );
+                    for e in errors.lock().unwrap().drain(..) {
+                        line!("[A0] ERROR DE CALLBACK: {e}");
                     }
                 }
-                Err(e) => line!("[D] ERROR al abrir la entrada cruda: {e}"),
+            }
+            Err(e) => line!("[A0] ERROR: {e}"),
+        },
+
+        // E0: asio-sys directo, solo, con los mismos contadores crudos para comparar con A0.
+        "e0" => {
+            #[cfg(all(windows, feature = "asio"))]
+            {
+                let mut emit = |s: &str| line!("{s}");
+                raw_asio_probe(&mut emit);
+            }
+            let (raw_e, raw_x) = raw_driver_counts();
+            line!("[E0] driver_crudo tras la prueba: entradas={raw_e} salidas={raw_x}");
+        }
+
+        // E1: igual que E0, pero tras haber hecho exactamente lo mismo que A0 hace antes de
+        // construir el flujo (buscar dispositivo, pedir configuración) y haber soltado ese
+        // dispositivo — para ver si ESE paso, no cpal en sí, es lo que deja algo en mal estado.
+        "e1" => {
+            let settings = audio_settings::Settings::load();
+            if let Some(name) = &settings.output_device {
+                match audio_settings::find_device(false, name, &settings) {
+                    Some(device) => match audio_settings::output_config(&device, &settings) {
+                        Ok(cfg) => line!("[E1] find_device+output_config ok: {cfg:?}"),
+                        Err(e) => line!("[E1] output_config ERROR: {e}"),
+                    },
+                    None => line!("[E1] find_device no encontró el dispositivo"),
+                }
+            }
+            line!("[E1] dispositivo cpal soltado, lanzando asio-sys directo...");
+            #[cfg(all(windows, feature = "asio"))]
+            {
+                let mut emit = |s: &str| line!("{s}");
+                raw_asio_probe(&mut emit);
+            }
+            let (raw_e, raw_x) = raw_driver_counts();
+            line!("[E1] driver_crudo tras la prueba: entradas={raw_e} salidas={raw_x}");
+        }
+
+        // B: motor completo de Rustbeat (se deja para comparar, ya con los contadores crudos).
+        "b" | _ => {
+            line!("-- B: motor de Rustbeat (AudioEngineHandle), Play tras 2s --");
+            let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
+            line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(500));
+                let (raw_e, raw_x) = raw_driver_counts();
+                line!(
+                    "[B antes de Play] callbacks={} | driver_crudo: entradas={} salidas={}",
+                    audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                    raw_e,
+                    raw_x
+                );
+            }
+            line!("-- B: enviando Play --");
+            audio.send(audio::AudioCommand::Play);
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(500));
+                let (raw_e, raw_x) = raw_driver_counts();
+                line!(
+                    "[B tras Play] callbacks={}, is_playing={}, xruns={}, errores={} | driver_crudo: entradas={} salidas={}",
+                    audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                    audio.telemetry.is_playing.load(Ordering::Relaxed),
+                    audio.telemetry.xruns.load(Ordering::Relaxed),
+                    audio.telemetry.stream_errors.load(Ordering::Relaxed),
+                    raw_e,
+                    raw_x
+                );
             }
         }
-        Err(e) => line!("[A] ERROR: {e}"),
     }
 
-    // --- B: motor completo de Rustbeat, Play retrasado 2s, 5s de conteo ---
-    line!("-- B: motor de Rustbeat (AudioEngineHandle), Play tras 2s --");
-    let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
-    line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(500));
-        line!(
-            "[B antes de Play] callbacks={}",
-            audio.telemetry.output_callbacks.load(Ordering::Relaxed)
-        );
-    }
-    line!("-- B: enviando Play --");
-    audio.send(audio::AudioCommand::Play);
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(500));
-        line!(
-            "[B tras Play] callbacks={}, is_playing={}, xruns={}, errores={}",
-            audio.telemetry.output_callbacks.load(Ordering::Relaxed),
-            audio.telemetry.is_playing.load(Ordering::Relaxed),
-            audio.telemetry.xruns.load(Ordering::Relaxed),
-            audio.telemetry.stream_errors.load(Ordering::Relaxed)
-        );
-    }
-
-    line!("-- E: asio-sys directo (sin cpal), registrando eventos del driver --");
-    #[cfg(all(windows, feature = "asio"))]
-    {
-        let mut emit = |s: &str| line!("{s}");
-        raw_asio_probe(&mut emit);
-    }
-
-    line!("=== fin de la prueba, log en {} ===", log_path.display());
+    line!("=== fin de la prueba (modo={mode}), log en {} ===", log_path.display());
 }
 
 /// Si el foco real está dentro de Rustbeat ahora mismo (ver `handle_auto_close`).
@@ -3104,7 +3145,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     if std::env::args().nth(1).as_deref() == Some("--asio-probe") {
-        asio_probe();
+        asio_probe(std::env::args().nth(2).unwrap_or_default());
         std::process::exit(0);
     }
     if std::env::var_os("RUSTBEAT_CHILD").is_none() && std::env::var_os("RUSTBEAT_NO_SUPERVISOR").is_none() {

@@ -373,6 +373,13 @@ static CALLBACK_FLAG: AtomicU32 = AtomicU32::new(0);
 static CALL_OUTPUT_READY: AtomicBool = AtomicBool::new(false);
 static CURRENT_SAMPLE_RATE: AtomicU64 = AtomicU64::new(0);
 
+/// PARCHE RUSTBEAT (diagnóstico, ver `rustbeat --asio-probe`): cuántas veces ha entrado y salido
+/// `buffer_switch_time_info`, el callback que llama de verdad el driver, antes de que ningún
+/// registro de `cpal` o de la propia app pueda filtrar nada. Si entradas crece pero algo aguas
+/// abajo se queda en 1, el fallo está en ese algo, no aquí.
+pub static RAW_CALLBACK_ENTRIES: AtomicU64 = AtomicU64::new(0);
+pub static RAW_CALLBACK_EXITS: AtomicU64 = AtomicU64::new(0);
+
 /// Identifies a driver event callback registered via [`Driver::add_event_callback`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverEventCallbackId(usize);
@@ -1249,6 +1256,7 @@ extern "C" fn buffer_switch_time_info(
     double_buffer_index: c_long,
     _direct_process: c_long,
 ) -> *mut ai::ASIOTime {
+    RAW_CALLBACK_ENTRIES.fetch_add(1, Ordering::Relaxed);
     // This lock is probably unavoidable, but locks in the audio stream are not great.
     let mut bcs = BUFFER_CALLBACK.lock().unwrap();
     let asio_time: &mut AsioTime = unsafe { &mut *(time as *mut AsioTime) };
@@ -1268,6 +1276,7 @@ extern "C" fn buffer_switch_time_info(
         unsafe { ai::ASIOOutputReady() };
     }
 
+    RAW_CALLBACK_EXITS.fetch_add(1, Ordering::Relaxed);
     time
 }
 
