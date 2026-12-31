@@ -1138,8 +1138,21 @@ impl Dialog {
                                     #[cfg(all(windows, feature = "asio"))]
                                     if clicked {
                                         self.message = match asio_sys::show_control_panel() {
-                                            Ok(()) => "Panel ASIO abierto.".to_string(),
-                                            Err(e) => format!("No se pudo abrir el panel ASIO: {e}"),
+                                            // ponytail: ASIOControlPanel() puede devolver Ok sin que
+                                            // se vea ninguna ventana (driver sin panel propio, o
+                                            // panel abierto sin foco detrás de Rustbeat) — sin
+                                            // hardware Windows a mano no se puede distinguir cuál es
+                                            // el caso, así que lo dejamos también en stderr para
+                                            // poder revisarlo tras relanzar con salida redirigida a
+                                            // un archivo.
+                                            Ok(()) => {
+                                                eprintln!("asio_sys::show_control_panel() -> Ok");
+                                                "Panel ASIO abierto (si no ves ninguna ventana nueva, puede que esté detrás de esta o que el driver no tenga panel propio).".to_string()
+                                            }
+                                            Err(e) => {
+                                                eprintln!("asio_sys::show_control_panel() -> Err: {e}");
+                                                format!("No se pudo abrir el panel ASIO: {e}")
+                                            }
                                         };
                                     }
                                     #[cfg(not(all(windows, feature = "asio")))]
