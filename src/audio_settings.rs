@@ -868,13 +868,13 @@ impl Dialog {
                         ("Audio", true),
                         ("MIDI", true),
                         ("General", true),
-                        ("Archivo", false),
+                        ("Archivo", true),
                         ("Tema", false),
                         ("Proyecto", false),
                         ("Info", false),
                         ("Depurar", false),
                         ("Cuenta", false),
-                        ("Acerca de", false),
+                        ("Acerca de", true),
                     ],
                     self.active_tab,
                     "No implementado todavía en Rustbeat.",
@@ -889,6 +889,14 @@ impl Dialog {
                 }
                 if self.active_tab == 2 {
                     self.show_general_tab(ui);
+                    return;
+                }
+                if self.active_tab == 3 {
+                    self.show_archivo_tab(ui);
+                    return;
+                }
+                if self.active_tab == 9 {
+                    self.show_acerca_tab(ui);
                     return;
                 }
                 // Mismo motivo que el `ScrollArea` de `show_general_tab`: a más del 100% de
@@ -1780,6 +1788,55 @@ impl Dialog {
             self.general_snapshot = self.settings.general.clone();
             self.save_general_change();
         }
+    }
+
+    fn show_archivo_tab(&mut self, ui: &mut egui::Ui) {
+        let max_height = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 35.0).max(200.0);
+        egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+            theme::fl_section_card(ui, "Copia de seguridad", |ui| {
+                ui.label("Autoguardado: cada 2 minutos, 5 copias por sesión, 8 sesiones conservadas.")
+                    .on_hover_text("Valores fijos en el código (no editables todavía): ver `autosave_if_due` y `prune_autosaves` en `src/files.rs` y `src/main.rs`.");
+                ui.horizontal(|ui| {
+                    ui.label("Carpeta de datos del usuario:");
+                    ui.label(egui::RichText::new(crate::files::config_dir().display().to_string()).weak());
+                });
+                if ui.add_enabled(false, egui::Button::new("Reiniciar")).on_disabled_hover_text("No implementado: la carpeta de datos del usuario no es reubicable todavía.").clicked() {}
+            });
+            theme::fl_section_card(ui, "Plugins", |ui| {
+                for (var, default) in [("CLAP_PATH", "~/.clap"), ("VST3_PATH", "~/.vst3")] {
+                    let value = std::env::var(var).unwrap_or_else(|_| format!("(no definida, se usa {default} y las carpetas estándar del sistema)"));
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{var}:"));
+                        ui.label(egui::RichText::new(value).weak());
+                    });
+                }
+                if ui.add_enabled(false, egui::Button::new("Gestionar plugins")).on_disabled_hover_text("No implementado: no hay un editor de carpetas de búsqueda de plugins todavía, solo las variables de entorno de arriba.").clicked() {}
+            });
+            theme::fl_section_card(ui, "Carpetas de búsqueda extras del navegador", |ui| {
+                disabled_radio(ui, false, "Añadir carpetas extra al navegador de muestras/plugins", "No implementado: el navegador de Rustbeat no admite carpetas de usuario añadidas a mano todavía.", theme::FL_GREEN);
+            });
+            theme::fl_section_card(ui, "Herramientas externas", |ui| {
+                disabled_radio(ui, false, "Lanzar herramientas externas (editor de scripts, etc.)", "No implementado: Rustbeat no integra herramientas externas configurables.", theme::FL_GREEN);
+            });
+        });
+        ui.label(&self.message);
+    }
+
+    fn show_acerca_tab(&mut self, ui: &mut egui::Ui) {
+        let max_height = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 35.0).max(200.0);
+        egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+            theme::fl_section_card(ui, "Rustbeat", |ui| {
+                ui.label(egui::RichText::new(format!("Rustbeat {}", env!("CARGO_PKG_VERSION"))).size(20.0).color(theme::FL_ORANGE));
+                ui.label(env!("CARGO_PKG_DESCRIPTION"));
+                ui.add_space(6.0);
+                ui.label(format!("Copyright © 2025-2026 {}", env!("CARGO_PKG_AUTHORS")));
+                ui.label(format!("Licencia {}", env!("CARGO_PKG_LICENSE")));
+                ui.hyperlink_to("Repositorio en GitHub", env!("CARGO_PKG_REPOSITORY"));
+            });
+            theme::fl_section_card(ui, "Creado por", |ui| {
+                ui.label(env!("CARGO_PKG_AUTHORS"));
+            });
+        });
     }
 }
 

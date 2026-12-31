@@ -5,6 +5,7 @@ edition = "2024"
 description = "Rustbeat: Digital Audio Workstation in Rust"
 authors = ["Enrique Lozano"]
 license = "MIT"
+repository = "https://github.com/aemon1977/Rustbeat"
 
 [dependencies]
 eframe = "0.33.3"
