@@ -37,12 +37,15 @@ pub struct MonitorSend {
     lost: Arc<AtomicU64>,
     /// Último tamaño de bloque (en frames) que entregó de verdad el dispositivo de entrada
     input_block: Arc<AtomicU32>,
+    /// Frecuencia de la entrada activa; 0 si todavía no se sabe (ver `prepare`).
+    input_rate: Arc<AtomicU32>,
 }
 
 pub struct MonitorReader {
     rx: Receiver<InputFrame>,
     lost: Arc<AtomicU64>,
     input_block: Arc<AtomicU32>,
+    input_rate: Arc<AtomicU32>,
     pair: Option<(InputFrame, InputFrame)>,
     phase: f64,
     /// Retardo (en frames de entrada) que de verdad guarda la cola tras el último `prepare()`
@@ -53,16 +56,19 @@ pub fn bridge() -> (MonitorSend, MonitorReader) {
     let (tx, rx) = bounded(QUEUE_CAPACITY_FRAMES);
     let lost = Arc::new(AtomicU64::new(0));
     let input_block = Arc::new(AtomicU32::new(0));
+    let input_rate = Arc::new(AtomicU32::new(0));
     (
         MonitorSend {
             tx,
             lost: lost.clone(),
             input_block: input_block.clone(),
+            input_rate: input_rate.clone(),
         },
         MonitorReader {
             rx,
             lost,
             input_block,
+            input_rate,
             pair: None,
             phase: 0.0,
             queued_frames: 0,
@@ -81,6 +87,12 @@ impl MonitorSend {
     /// muestra), para que la cola sepa a qué tamaño de bloque está grabando en realidad.
     pub fn note_input_block(&self, frames: usize) {
         self.input_block.store(frames as u32, Ordering::Relaxed);
+    }
+
+    /// Frecuencia real del dispositivo de entrada: hace falta para pasar `output_block_frames` a
+    /// frames de entrada en `prepare` cuando entrada y salida van a frecuencias distintas.
+    pub fn note_input_rate(&self, rate: u32) {
+        self.input_rate.store(rate, Ordering::Relaxed);
     }
 
     /// Último tamaño de bloque (en frames) que de verdad entregó el dispositivo de entrada
@@ -102,10 +114,19 @@ impl MonitorReader {
 
     /// Limita el retardo al tamaño real de los bloques de entrada y salida (más un margen por el
     /// desvío de los dos relojes), en vez de a un tope fijo ajeno a la configuración real.
-    /// `output_block_frames` es el tamaño del bloque de salida que se está rellenando ahora mismo.
-    pub fn prepare(&mut self, output_block_frames: usize) {
+    /// `output_block_frames`/`output_rate` son el tamaño y la frecuencia del bloque de salida que
+    /// se está rellenando ahora mismo; se convierten a frames de entrada antes de comparar, porque
+    /// `input_block` ya está en frames de ENTRADA (si las dos frecuencias difieren, p.ej. 96kHz de
+    /// entrada contra 48kHz de salida, comparar los frames en bruto recorta la cola de más).
+    pub fn prepare(&mut self, output_block_frames: usize, output_rate: u32) {
         let input_block = self.input_block.load(Ordering::Relaxed).max(1) as usize;
-        let healthy = input_block.max(output_block_frames) + DRIFT_MARGIN_FRAMES;
+        let input_rate = self.input_rate.load(Ordering::Relaxed);
+        let output_as_input_frames = if input_rate > 0 && output_rate > 0 && input_rate != output_rate {
+            (output_block_frames as u64 * input_rate as u64 / output_rate as u64) as usize
+        } else {
+            output_block_frames
+        };
+        let healthy = input_block.max(output_as_input_frames) + DRIFT_MARGIN_FRAMES;
         if self.rx.len() > healthy + TRIM_HYSTERESIS_FRAMES {
             while self.rx.len() > healthy {
                 if self.rx.try_recv().is_err() {
@@ -196,7 +217,7 @@ mod tests {
         }
         assert_eq!(rx.rx.len(), QUEUE_CAPACITY_FRAMES);
         assert_eq!(rx.lost_frames(), 904);
-        rx.prepare(128); // sin note_input_block: se asume 1 frame de entrada, manda la salida
+        rx.prepare(128, 48000); // sin note_input_block: se asume 1 frame de entrada, manda la salida
         assert_eq!(rx.rx.len(), 128 + DRIFT_MARGIN_FRAMES);
         assert_eq!(rx.next(48000.0).unwrap().samples[0], 0.25);
     }
@@ -208,7 +229,7 @@ mod tests {
         for _ in 0..5000 {
             tx.send(frame(0.25, 48000));
         }
-        rx.prepare(64);
+        rx.prepare(64, 48000);
         assert_eq!(rx.rx.len(), 64 + DRIFT_MARGIN_FRAMES);
         assert_eq!(rx.queued_frames(), 64 + DRIFT_MARGIN_FRAMES);
     }
@@ -220,7 +241,7 @@ mod tests {
         for _ in 0..300 {
             tx.send(frame(0.5, 48000));
         }
-        rx.prepare(128);
+        rx.prepare(128, 48000);
         assert_eq!(rx.rx.len(), 300, "un retardo normal no debe recortarse");
     }
 
@@ -234,7 +255,7 @@ mod tests {
         for _ in 0..(QUEUE_CAPACITY_FRAMES + 1000) {
             tx.send(frame(0.25, 48000));
         }
-        rx.prepare(2048);
+        rx.prepare(2048, 48000);
         let healthy = 2048 + DRIFT_MARGIN_FRAMES;
         assert_eq!(rx.rx.len(), healthy);
         assert_eq!(rx.queued_frames(), healthy);
@@ -254,19 +275,39 @@ mod tests {
             for _ in 0..right_at_the_edge {
                 tx.send(frame(0.25, 48000));
             }
-            rx.prepare(block);
+            rx.prepare(block, 48000);
             assert_eq!(
                 rx.rx.len(),
                 right_at_the_edge,
                 "justo en el límite todavía no se recorta (bloque {block})"
             );
             tx.send(frame(0.25, 48000));
-            rx.prepare(block);
+            rx.prepare(block, 48000);
             assert_eq!(
                 rx.rx.len(),
                 healthy,
                 "un paso por encima del límite sí se recorta, y siempre al mismo sitio (bloque {block})"
             );
         }
+    }
+
+    #[test]
+    fn mismatched_input_and_output_rates_are_converted_before_comparing() {
+        // Entrada a 96kHz, salida a 48kHz: un bloque de salida de 2048 frames equivale a 4096
+        // frames de entrada. Sin la conversión, se compararían en bruto y se recortaría un
+        // retardo sano (de hasta justo bajo 4096 + margen) como si el margen sano fuera solo
+        // 2048 + margen.
+        let (tx, mut rx) = bridge();
+        tx.note_input_block(4096);
+        tx.note_input_rate(96000);
+        for _ in 0..3500 {
+            tx.send(frame(0.25, 96000));
+        }
+        rx.prepare(2048, 48000);
+        assert_eq!(
+            rx.rx.len(),
+            3500,
+            "un retardo sano en frames de entrada no debe recortarse solo por mirar frames de salida sin convertir"
+        );
     }
 }

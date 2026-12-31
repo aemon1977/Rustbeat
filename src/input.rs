@@ -597,6 +597,7 @@ where
                 }
                 if let Some(monitor) = &monitor {
                     monitor.note_input_block(data.len() / channels);
+                    monitor.note_input_rate(input_rate);
                     for source in data.chunks_exact(channels) {
                         let mut frame = crate::monitor::InputFrame {
                             samples: [0.0; 64],

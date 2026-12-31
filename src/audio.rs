@@ -1950,7 +1950,7 @@ impl AudioCore {
 
         self.configure_compensation();
         if let Some(monitor) = &mut self.monitor {
-            monitor.prepare(frames);
+            monitor.prepare(frames, self.sample_rate as u32);
         }
 
         let (loop_start, mut loop_end) = match self.project.loop_mode {
