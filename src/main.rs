@@ -265,9 +265,34 @@ fn asio_probe() {
     line!("=== asio-probe ===");
     line!("asio_shared_input() = {}", asio_shared_input());
 
-    line!("-- abriendo motor de salida --");
+    line!("-- abriendo motor de salida (sin reproducir todavía) --");
     let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
     line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
+
+    line!("-- abriendo entrada ANTES de reproducir (entrada y salida juntas) --");
+    let t0 = Instant::now();
+    let rec = match input::Recorder::start_with_monitor(None, true) {
+        Ok(rec) => {
+            line!(
+                "entrada abierta en {:?}: {} ({} canales, {} Hz){}",
+                t0.elapsed(),
+                rec.device_name,
+                rec.channels,
+                rec.sample_rate,
+                rec.buffer_warning
+                    .as_ref()
+                    .map(|w| format!(" — aviso: {w}"))
+                    .unwrap_or_default()
+            );
+            Some(rec)
+        }
+        Err(e) => {
+            line!("ERROR al abrir la entrada: {e}");
+            None
+        }
+    };
+
+    line!("-- ahora sí, reproduciendo --");
     audio.send(audio::AudioCommand::Play);
 
     fn watch_report(label: &str, audio: &audio::AudioEngineHandle, secs: u64) -> String {
@@ -300,32 +325,14 @@ fn asio_probe() {
         )
     }
 
-    line!("{}", watch_report("solo salida, antes de abrir entrada", &audio, 2));
-
-    line!("-- abriendo entrada (con la salida ya sonando) --");
-    let t0 = Instant::now();
-    match input::Recorder::start_with_monitor(None, true) {
-        Ok(rec) => {
-            line!(
-                "entrada abierta en {:?}: {} ({} canales, {} Hz){}",
-                t0.elapsed(),
-                rec.device_name,
-                rec.channels,
-                rec.sample_rate,
-                rec.buffer_warning
-                    .as_ref()
-                    .map(|w| format!(" — aviso: {w}"))
-                    .unwrap_or_default()
-            );
-            line!("{}", watch_report("salida, justo tras abrir la entrada", &audio, 2));
-            std::thread::sleep(Duration::from_millis(500));
-            let level = rec.level();
-            let dropped = rec.dropped_now();
-            line!("nivel de entrada tras ~2.5s: {level:.4}, frames perdidos: {dropped}");
-            line!("{}", watch_report("salida, unos segundos después", &audio, 2));
-        }
-        Err(e) => line!("ERROR al abrir la entrada: {e}"),
+    line!("{}", watch_report("justo tras Play (entrada ya estaba abierta)", &audio, 2));
+    if let Some(rec) = &rec {
+        std::thread::sleep(Duration::from_millis(500));
+        let level = rec.level();
+        let dropped = rec.dropped_now();
+        line!("nivel de entrada tras ~2.5s: {level:.4}, frames perdidos: {dropped}");
     }
+    line!("{}", watch_report("unos segundos después", &audio, 2));
     line!("=== fin de la prueba, log en {} ===", log_path.display());
 }
 
