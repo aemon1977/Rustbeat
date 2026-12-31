@@ -315,7 +315,9 @@ pub struct AudioCore {
     track_eq: Vec<crate::eq::ParamEqDsp>,
     seed_counter: u32,
     recording_audio: bool,
-    recording_marker: Option<u64>,
+    /// `pub(crate)`: el callback real de cpal lo limpia tras la primera marca de alineación (ver
+    /// `start_stream`); las pruebas lo simulan directamente para no depender de ese callback.
+    pub(crate) recording_marker: Option<u64>,
     count_in: f64,
     count_in_elapsed: f64,
     click_recording: bool,
@@ -2119,8 +2121,10 @@ impl AudioCore {
                     // una toma, armar o seleccionar una pista para "Escuchar entrada" no debe meter
                     // ruido por los altavoces, solo sirve para comprobar niveles (level() en
                     // input::Recorder, aparte de este bus). Seguimos leyendo `next()` igualmente
-                    // para no acumular la cola sin drenar.
-                    if self.recording_marker.is_some() {
+                    // para no acumular la cola sin drenar. `recording_marker` no vale para esto:
+                    // se consume tras la primera marca de alineación (ver más abajo), así que la
+                    // puerta tiene que ser el flag persistente de toda la toma.
+                    if self.recording_audio {
                         let selected = self.project.selected_mixer_track;
                         let any_armed = self.project.mixer_tracks.iter().any(|t| t.record_input.is_some());
                         for (i, track) in self

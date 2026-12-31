@@ -1030,6 +1030,29 @@ fn lowering_undo_levels_trims_history_already_built_up() {
 }
 
 #[test]
+fn redoing_past_the_undo_limit_after_lowering_it_still_respects_the_limit() {
+    use crate::history::History;
+    let mut p = ProjectState::new_empty();
+    let mut h = History::new(&p);
+    for i in 0..5 {
+        p.markers.push((i as f32, "M".into()));
+        h.commit(&p);
+    }
+    for _ in 0..5 {
+        assert!(h.undo(&mut p));
+    }
+    h.set_max_steps(2);
+    // Rehacer los 5 pasos no debería devolver más de los 2 que el límite permite conservar.
+    for _ in 0..5 {
+        h.redo(&mut p);
+    }
+    for _ in 0..2 {
+        assert!(h.undo(&mut p));
+    }
+    assert!(!h.undo(&mut p), "rehacer no debería saltarse el límite bajado mientras tanto");
+}
+
+#[test]
 fn automation_playback_is_not_a_user_change() {
     use crate::history::History;
     let mut p = ProjectState::new_empty();

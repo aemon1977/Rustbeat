@@ -323,6 +323,7 @@ fn input_monitoring_uses_selected_physical_channels_and_the_insert_effects() {
         let mut core = AudioCore::new(44100.0, project);
         core.handle_command(AudioCommand::SetMonitor(Some(Box::new(reader))));
         // El monitorizado en directo solo suena durante una toma real.
+        core.handle_command(AudioCommand::SetRecording(true));
         core.handle_command(AudioCommand::MarkRecording(1));
         let mut l = vec![0.0; 512];
         let mut r = l.clone();
@@ -340,6 +341,44 @@ fn input_monitoring_uses_selected_physical_channels_and_the_insert_effects() {
     p.mixer_tracks[4].effects.push(fx);
     let wet = run(p);
     assert!(dry.iter().zip(wet).any(|(a, b)| (a - b).abs() > 0.01));
+}
+
+/// `recording_marker` se consume tras la primera marca de alineación de la toma (ver el callback
+/// real de cpal en `start_stream`): la puerta de la monitorización en directo no puede depender de
+/// él o se queda muda a partir del segundo bloque, aunque la grabación siga en marcha.
+#[test]
+fn input_monitoring_keeps_sounding_after_the_recording_marker_is_consumed() {
+    use crate::monitor::{InputFrame, bridge};
+    let mut p = ProjectState::new_empty();
+    p.metronome_enabled = false;
+    p.mixer_tracks[4].input_monitor = true;
+    p.mixer_tracks[4].record_input = Some(1);
+    p.mixer_tracks[4].record_stereo = true;
+    let (feed, reader) = bridge();
+    let mut frame = InputFrame { samples: [0.0; 64], channels: 3, sample_rate: 44100 };
+    frame.samples[1] = 0.1;
+    frame.samples[2] = -0.2;
+    for _ in 0..4096 {
+        feed.send(frame);
+    }
+    let mut core = AudioCore::new(44100.0, p);
+    core.handle_command(AudioCommand::SetMonitor(Some(Box::new(reader))));
+    core.handle_command(AudioCommand::SetRecording(true));
+    core.handle_command(AudioCommand::MarkRecording(1));
+    let mut l = vec![0.0; 512];
+    let mut r = l.clone();
+    core.render_block(&mut l, &mut r);
+    assert!(l.iter().all(|v| *v > 0.0), "primer bloque: debería sonar");
+    // El callback real de cpal consume `recording_marker` tras la primera marca de alineación;
+    // lo simulamos aquí para no depender de ese callback.
+    core.recording_marker = None;
+    // Como un dispositivo real, la entrada sigue entregando bloques mientras pasa el tiempo
+    // (si no, `prepare()` ya habría recortado la cola al margen sano en el primer bloque).
+    for _ in 0..4096 {
+        feed.send(frame);
+    }
+    core.render_block(&mut l, &mut r);
+    assert!(l.iter().all(|v| *v > 0.0), "segundo bloque: no debería quedarse muda");
 }
 
 /// Solo se ejecuta con el dispositivo virtual configurado por scripts/test-virtual-audio.sh.

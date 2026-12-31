@@ -58,6 +58,11 @@ impl History {
         self.commit(project);
         let Some(next) = self.redo.pop() else { return false };
         self.undo.push(std::mem::replace(&mut self.baseline, next));
+        // Mismo tope que `commit`: si se bajó `max_steps` mientras había pasos en `redo`,
+        // rehacerlos todos no debe devolver más pasos de deshacer que el límite configurado.
+        if self.undo.len() > self.max_steps {
+            self.undo.remove(0);
+        }
         restore(project, &self.baseline);
         true
     }
