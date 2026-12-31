@@ -37,10 +37,13 @@ jobs:
           cd dist && zip -r "rustbeat-macos-$arch.zip" "rustbeat-macos-$arch"
           # Binario suelto (sin comprimir), aparte del .zip: lo necesita la autoactualización
           # (src/updater.rs, asset_name_for) para poder descargarlo y sustituirlo sin tener que
-          # descomprimir nada dentro de la app. Nombre de archivo local distinto del de la carpeta
-          # de al lado (que ya se llama "rustbeat-macos-$arch"); se sube al Release con su nombre
-          # final en el paso de abajo (sintaxis `archivo#nombre` de `gh release upload`).
-          cp "rustbeat-macos-$arch/rustbeat" "rustbeat-macos-$arch-raw"
+          # descomprimir nada dentro de la app. `gh release upload` usa el nombre de archivo tal
+          # cual como nombre del asset (el sufijo `#etiqueta` solo pone una descripción visible,
+          # no renombra: ver «gh release upload --help»), así que tiene que llamarse exactamente
+          # "rustbeat-macos-$arch" de entrada; va en una subcarpeta aparte para no chocar con la
+          # carpeta del mismo nombre de un par de líneas más arriba.
+          mkdir -p raw
+          cp "rustbeat-macos-$arch/rustbeat" "raw/rustbeat-macos-$arch"
           echo "ARCH=$arch" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
@@ -54,4 +57,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ github.ref_name }}" "dist/rustbeat-macos-${{ env.ARCH }}.zip" --clobber
-          gh release upload "${{ github.ref_name }}" "dist/rustbeat-macos-${{ env.ARCH }}-raw#rustbeat-macos-${{ env.ARCH }}" --clobber
+          gh release upload "${{ github.ref_name }}" "dist/raw/rustbeat-macos-${{ env.ARCH }}" --clobber
