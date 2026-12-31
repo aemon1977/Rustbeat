@@ -41,6 +41,7 @@ mod tests_features;
 #[cfg(test)]
 mod tests_midi;
 mod ui;
+mod updater;
 mod vst3_fx;
 mod vst3_gui;
 mod wav;
