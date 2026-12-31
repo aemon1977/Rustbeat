@@ -81,6 +81,25 @@ fn pedal_controls_note_off_can_be_turned_off_so_the_pedal_cc_is_not_intercepted(
 }
 
 #[test]
+fn turning_off_pedal_controls_note_off_releases_notes_already_deferred_by_a_held_pedal() {
+    use crate::audio_settings::LiveMidiBehavior;
+    let (mut core, _) = synth();
+    send(&mut core, &[0xb0, 64, 127]); // pedal pisado (ajuste activo por defecto)
+    send(&mut core, &[0x90, 60, 100]);
+    send(&mut core, &[0x80, 60, 0]); // soltar la tecla: queda diferida porque el pedal sigue pisado
+    assert!(render(&mut core, 4096) > 0.01, "debe seguir sonando mientras el pedal está pisado");
+    core.handle_command(AudioCommand::SetMidiBehavior(LiveMidiBehavior {
+        pedal_controls_note_off: false,
+        ..Default::default()
+    }));
+    render(&mut core, 44100);
+    assert!(
+        render(&mut core, 4096) < 1e-6,
+        "apagar el ajuste con el pedal pisado no debe dejar la nota sonando para siempre"
+    );
+}
+
+#[test]
 fn omni_preview_channel_plays_each_rack_channel_by_note_index_instead_of_the_selected_one() {
     use crate::audio_settings::LiveMidiBehavior;
     let (mut core, _first) = synth();

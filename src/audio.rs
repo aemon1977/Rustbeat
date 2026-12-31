@@ -890,7 +890,20 @@ impl AudioCore {
             }
             AudioCommand::SetMonitor(reader) => self.monitor = reader,
             AudioCommand::MonitorAll(on) => self.monitor_all = on,
-            AudioCommand::SetMidiBehavior(behavior) => self.midi_behavior = behavior,
+            AudioCommand::SetMidiBehavior(behavior) => {
+                // Si se apaga mientras el pedal sigue físicamente pisado, el próximo CC64 de
+                // soltarlo ya no pasará por el brazo de abajo que libera `midi_deferred` (una vez
+                // apagado, ese CC se reenvía tal cual al instrumento): soltar ya lo que había
+                // diferido, o se quedaría sonando para siempre.
+                if self.midi_behavior.pedal_controls_note_off && !behavior.pedal_controls_note_off
+                {
+                    self.midi_sustain.fill(false);
+                    while let Some(key) = self.midi_deferred.iter().next().copied() {
+                        self.release_midi_key(key.0, key.1);
+                    }
+                }
+                self.midi_behavior = behavior;
+            }
             AudioCommand::MarkRecording(token) => self.recording_marker = Some(token),
             AudioCommand::SetRecording(on) => {
                 self.recording_audio = on;
