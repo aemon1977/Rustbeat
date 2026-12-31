@@ -4243,3 +4243,118 @@ fn renaming_what_you_sent_renames_its_insert_unless_the_insert_has_its_own_name(
     }
     assert_eq!(p.mixer_tracks[3].name, "Bajo");
 }
+
+/// El foco real de X11 (ver `crate::focus`) solo se había comprobado por tipos: aquí se ejecuta
+/// de verdad sobre un Xvfb propio, escribiendo `_NET_ACTIVE_WINDOW` en la raíz a mano (no hace
+/// falta un gestor de ventanas real para eso, cualquier cliente puede poner esa propiedad).
+#[cfg(target_os = "linux")]
+#[test]
+fn real_x11_foreground_tells_our_pid_from_not_ours_from_unknown() {
+    own_process!(&[]);
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    // Sin que nadie haya puesto la propiedad en la raíz todavía: no hay base para decir nada.
+    assert_eq!(crate::focus::foreground(), crate::focus::Foreground::Unknown);
+
+    let (_window_conn, window, _delete) =
+        crate::clap_gui::create_window("prueba de foco", 200, 150).expect("crear ventana de prueba");
+    let (write_conn, screen) = x11rb::connect(None).expect("conectar a Xvfb");
+    let root = write_conn.setup().roots[screen].root;
+    let active_window = write_conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+
+    write_conn
+        .change_property32(PropMode::REPLACE, root, active_window, AtomEnum::WINDOW, &[window])
+        .unwrap();
+    write_conn.sync().unwrap();
+    assert_eq!(
+        crate::focus::foreground(),
+        crate::focus::Foreground::Pid(std::process::id()),
+        "la ventana activa es nuestra y publica _NET_WM_PID (ver clap_gui::create_window)"
+    );
+
+    write_conn
+        .change_property32(PropMode::REPLACE, root, active_window, AtomEnum::WINDOW, &[0])
+        .unwrap();
+    write_conn.sync().unwrap();
+    assert_eq!(
+        crate::focus::foreground(),
+        crate::focus::Foreground::NotOurs,
+        "0 (\"None\") es la señal EWMH de que ninguna ventana X11 tiene el foco"
+    );
+}
+
+/// Comprueba la secuencia de `Rack` de la que depende recuperar el audio tras «cierre automático»
+/// (ver `main.rs::restart_audio`) con un editor de plugin remoto abierto: `AudioEngineHandle::stop()`
+/// mata al hijo (soltar su lado de audio es EOF para él → `exit(0)`, ver `src/remote.rs`) justo
+/// cuando su editor sigue "abierto" aquí. No ejercita `update()` ni la puerta
+/// `!audio_released_for_focus` que evita que el `tick()` de cada fotograma note ese control muerto
+/// antes de tiempo y suelte un "se cerró inesperadamente" falso (eso haría falta una pasada real
+/// de la app, ver `handle_auto_close`); esto solo fija que, una vez a salvo de esa puerta, el resto
+/// de la secuencia es sólida: el estado capturado antes de matar al hijo sigue intacto después (no
+/// lo pisa un segundo intento de captura contra un control muerto), y reiniciar y reabrir el mismo
+/// editor no deja ni bloqueos ni avisos de por medio.
+#[cfg(unix)]
+#[test]
+fn surviving_a_dead_remote_editor_keeps_its_state_and_reopens_without_a_false_notice() {
+    own_process!(&["Nekobi.clap"]);
+    // SAFETY: el test se ejecuta solo en su propio proceso (own_process!) y nadie más lee esto a la vez
+    unsafe { std::env::set_var("RUSTBEAT_ISOLATE", "1") };
+    let info = crate::clap_host::scan().into_iter().find(|p| p.name.contains("Nekobi")).expect("falta Nekobi");
+    let plugin = crate::clap_host::new_instrument(&info, 44100.0).unwrap();
+    let mut p = ProjectState::new_empty();
+    let id = p.add_channel_clap(plugin.clone());
+    let state_of = |p: &ProjectState| match &p.channels.iter().find(|c| c.id == id).unwrap().instrument {
+        ChannelInstrument::Clap(plugin) => plugin.state.clone(),
+        _ => unreachable!(),
+    };
+    let mut rack = crate::clap_host::Rack::default();
+    // El lado de audio (`list`, lo que `AudioCore` tendría metido en el hilo de audio real) hay
+    // que mantenerlo vivo hasta soltarlo a propósito: si se suelta antes, el hijo ya lo nota como
+    // un EOF en su lado de audio y sale solo (ver `src/remote.rs`), y entonces lo que falla es
+    // `open_window` de más abajo, no lo que este test quiere comprobar.
+    let (list, errors) = rack.missing_instruments(&p.channels, 44100.0);
+    assert!(errors.is_empty(), "{errors:?}");
+    let target = crate::clap_host::Target::Instrument(id.clone(), plugin.id.clone());
+    rack.open_window(target.clone(), "prueba").unwrap();
+    assert_eq!(rack.window_open(), Some(&target), "el editor debe quedar abierto");
+
+    rack.capture_states(&mut p);
+    let state_before = state_of(&p);
+    assert!(state_before.as_ref().is_some_and(|s| !s.is_empty()), "{state_before:?}");
+
+    // Simula lo que `audio.stop()` provoca de verdad: soltar el lado de audio mata al hijo entero
+    // (EOF → `exit(0)`, ver `src/remote.rs`), control incluido. Da tiempo a que el hijo lo note.
+    let since_killed = std::time::Instant::now();
+    drop(list);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(rack.window_open(), Some(&target), "soltar el audio no cierra la ventana por sí solo");
+
+    // `restart_audio` vuelve a capturar antes de `reset()`: contra un control ya muerto no debe
+    // perder lo que ya se había capturado mientras vivía.
+    rack.capture_states(&mut p);
+    assert_eq!(state_of(&p), state_before, "no debe perderse el estado capturado al morir el hijo");
+
+    // Reiniciar y reabrir el mismo editor, como hace `restart_audio` al recuperar el foco.
+    rack.reset();
+    let (list2, errors2) = rack.missing_instruments(&p.channels, 44100.0);
+    assert!(errors2.is_empty(), "{errors2:?}"); // también delataría un "plugin bloqueado" de sobra
+    rack.open_window(target.clone(), "prueba").unwrap();
+    assert_eq!(rack.window_open(), Some(&target), "el editor debe poder reabrirse");
+    assert!(!rack.tick(&mut p), "no hay cambio de parámetros que reportar");
+    assert!(rack.window_open().is_some(), "un tick tras reabrir no debe volver a cerrarla");
+    assert!(rack.take_notices().is_empty(), "nada de esto debe soltar un aviso de \"se cerró\"");
+    assert!(
+        since_killed.elapsed() < std::time::Duration::from_secs(8),
+        "toda la secuencia debe ir muy por debajo del plazo de control de 8 s"
+    );
+    drop(list2);
+
+    unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
+}

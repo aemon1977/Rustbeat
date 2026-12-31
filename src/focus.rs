@@ -3,17 +3,34 @@
 //! confundir un editor de plugin (ventana nuestra aparte, a veces hasta de un proceso aparte)
 //! con que el usuario se ha ido de verdad a otro programa.
 
+/// Qué se pudo averiguar de la ventana activa ahora mismo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// La ventana activa pertenece a este PID.
+    Pid(u32),
+    /// Seguro que no hay ninguna ventana nuestra con el foco (en Linux/X11: el gestor de
+    /// ventanas dice que no hay ninguna ventana X11 activa — lo normal si el foco está en una
+    /// app nativa de Wayland, que el servidor X ni ve). No se representa como `Pid(0)`: un PID
+    /// real nunca es 0, pero `RemoteControl::pid()` sí puede devolver 0 (sin proceso hijo), y
+    /// confundir los dos sería tratar "no es nuestra" como "es nuestra" por accidente.
+    NotOurs,
+    /// No se pudo saber (sin X11/XWayland, sin gestor EWMH, llamada fallida…). Distinto de
+    /// `NotOurs`: aquí no hay ninguna garantía, así que el llamador debe decidir con cautela.
+    Unknown,
+}
+
 #[cfg(target_os = "windows")]
-pub use crate::win_gui::foreground_pid;
+pub use crate::win_gui::foreground;
 
 #[cfg(target_os = "macos")]
-pub use crate::mac_gui::foreground_pid;
+pub use crate::mac_gui::foreground;
 
 #[cfg(target_os = "linux")]
-pub use linux::foreground_pid;
+pub use linux::foreground;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::Foreground;
     use std::cell::OnceCell;
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
@@ -51,37 +68,45 @@ mod linux {
         static QUERY: OnceCell<Option<Query>> = const { OnceCell::new() };
     }
 
-    /// PID dueño de la ventana activa según el gestor de ventanas (EWMH `_NET_ACTIVE_WINDOW` +
-    /// `_NET_WM_PID`). `None` si no se pudo saber: sin X11/XWayland, sin gestor EWMH (poco común
-    /// pero posible), o la ventana activa no publica su PID (en Wayland puro, sin XWayland,
-    /// `_NET_ACTIVE_WINDOW` normalmente ni existe). El llamador debe tratar `None` como
-    /// "no se sabe", no como "no es nuestra".
-    pub fn foreground_pid() -> Option<u32> {
+    /// Ventana activa según el gestor de ventanas (EWMH `_NET_ACTIVE_WINDOW` + `_NET_WM_PID`).
+    pub fn foreground() -> Foreground {
         QUERY.with(|cell| {
-            let q = cell.get_or_init(build).as_ref()?;
-            let active = q
+            let Some(q) = cell.get_or_init(build).as_ref() else {
+                return Foreground::Unknown;
+            };
+            let Some(active) = q
                 .connection
                 .get_property(false, q.root, q.active_window, AtomEnum::WINDOW, 0, 1)
-                .ok()?
-                .reply()
-                .ok()?
-                .value32()?
-                .next()?;
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            else {
+                return Foreground::Unknown;
+            };
+            // EWMH: 0 ("None") es lo que pone un gestor de ventanas conforme cuando ninguna
+            // ventana X11 tiene el foco — incluido cuando se lo ha llevado una app nativa de
+            // Wayland, invisible para el servidor X. Nuestras propias ventanas (principal y
+            // editores de plugin) son siempre X11, así que esto sí significa "no es nuestra".
             if active == 0 {
-                return None;
+                return Foreground::NotOurs;
             }
-            q.connection
+            match q
+                .connection
                 .get_property(false, active, q.wm_pid, AtomEnum::CARDINAL, 0, 1)
-                .ok()?
-                .reply()
-                .ok()?
-                .value32()?
-                .next()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            {
+                Some(pid) => Foreground::Pid(pid),
+                // Hay una ventana X11 activa pero no publica su PID: no hay base para decir ni
+                // que es nuestra ni que no lo es.
+                None => Foreground::Unknown,
+            }
         })
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-pub fn foreground_pid() -> Option<u32> {
-    None
+pub fn foreground() -> Foreground {
+    Foreground::Unknown
 }

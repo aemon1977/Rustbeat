@@ -218,7 +218,13 @@ const FOCUS_RELEASE_DEBOUNCE: std::time::Duration = std::time::Duration::from_mi
 /// - `foreground_is_ours`: si se pudo saber el PID de la ventana activa del sistema operativo,
 ///   si ese PID es nuestro (proceso principal o uno de los plugins en proceso aparte).
 /// - `has_open_editor`: hay algún editor de plugin abierto ahora mismo.
-fn is_window_focus_ours(main_focused: bool, foreground_is_ours: Option<bool>, has_open_editor: bool) -> bool {
+/// - `released`: si el audio ya está soltado por cierre automático ahora mismo. Una lectura
+///   `Unknown` pasajera (p. ej. `GetForegroundWindow` devuelve nulo a mitad de un alt-tab, o la
+///   ventana activa de X11 se destruye entre las dos consultas de propiedad) nunca debe bastar
+///   para recuperar el audio de golpe sin el margen de espera: aquí se trata como "no es nuestra"
+///   y se espera a la siguiente lectura, en vez de usar `has_open_editor` como con el audio aún
+///   puesto (ahí sí conviene no soltar ante la duda).
+fn is_window_focus_ours(main_focused: bool, foreground_is_ours: Option<bool>, has_open_editor: bool, released: bool) -> bool {
     if main_focused {
         return true;
     }
@@ -227,7 +233,7 @@ fn is_window_focus_ours(main_focused: bool, foreground_is_ours: Option<bool>, ha
         // No se pudo saber el PID de la ventana activa (sin X11/XWayland, Wayland puro, gestor
         // de ventanas sin EWMH…): con un editor de plugin abierto, mejor mantener el
         // comportamiento de siempre (no soltar) que arriesgarse a un falso "se ha ido".
-        None => has_open_editor,
+        None => has_open_editor && !released,
     }
 }
 
@@ -1802,8 +1808,17 @@ use egui::{Key, Modifiers};
             return;
         }
         let main_focused = ctx.input(|i| i.focused);
-        let foreground_is_ours = crate::focus::foreground_pid().map(|pid| self.plugins.is_our_window(pid));
-        let ours = is_window_focus_ours(main_focused, foreground_is_ours, self.plugins.has_open_window());
+        let foreground_is_ours = match crate::focus::foreground() {
+            crate::focus::Foreground::Pid(pid) => Some(self.plugins.is_our_window(pid)),
+            crate::focus::Foreground::NotOurs => Some(false),
+            crate::focus::Foreground::Unknown => None,
+        };
+        let ours = is_window_focus_ours(
+            main_focused,
+            foreground_is_ours,
+            self.plugins.has_open_window(),
+            self.audio_released_for_focus,
+        );
         if ours {
             self.unfocused_since = None;
             if self.audio_released_for_focus {
@@ -2494,16 +2509,24 @@ impl eframe::App for FlRustStudioApp {
             }
         }
 
-        // cambios hechos en la ventana del plugin: se guardan y se deshacen como los demás
-        if let Some(notice) = self.plugins.take_notices().pop() {
-            self.hint = notice;
-        }
-        if self.plugins.tick(&mut self.project) {
-            sync_needed = true;
-            self.last_wheel = Some(std::time::Instant::now());
-        }
-        if self.plugins.window_open().is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        // cambios hechos en la ventana del plugin: se guardan y se deshacen como los demás.
+        // Nada de esto mientras «cierre automático» tiene el audio soltado: `audio.stop()` ya
+        // mató al hijo de cualquier plugin en proceso aparte (soltar su lado de audio es EOF para
+        // él, ver `src/remote.rs`), así que su control también está muerto aunque su ventana siga
+        // "abierta" aquí. El primer `tick()` que lo note cerraría esa ventana de golpe y soltaría
+        // un aviso falso de "se cerró inesperadamente", justo antes de que `restart_audio` mirara
+        // a cuál reabrir.
+        if !self.audio_released_for_focus {
+            if let Some(notice) = self.plugins.take_notices().pop() {
+                self.hint = notice;
+            }
+            if self.plugins.tick(&mut self.project) {
+                sync_needed = true;
+                self.last_wheel = Some(std::time::Instant::now());
+            }
+            if self.plugins.window_open().is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
         }
 
         let plugin_request = ctx.data_mut(|d| {
@@ -2796,18 +2819,28 @@ mod tests {
     #[test]
     fn window_focus_ours_prefers_the_main_window_then_the_real_foreground_pid() {
         // La principal manda siempre, pase lo que pase con el resto.
-        assert!(is_window_focus_ours(true, Some(false), false));
-        assert!(is_window_focus_ours(true, None, false));
+        assert!(is_window_focus_ours(true, Some(false), false, false));
+        assert!(is_window_focus_ours(true, None, false, false));
         // Sin la principal, pero el PID activo es nuestro (editor de plugin, local o remoto).
-        assert!(is_window_focus_ours(false, Some(true), false));
-        assert!(is_window_focus_ours(false, Some(true), true));
+        assert!(is_window_focus_ours(false, Some(true), false, false));
+        assert!(is_window_focus_ours(false, Some(true), true, false));
         // Sin la principal y el PID activo es de otro programa: nos hemos ido de verdad.
-        assert!(!is_window_focus_ours(false, Some(false), true));
-        assert!(!is_window_focus_ours(false, Some(false), false));
-        // No se pudo saber el PID activo (sin X11/XWayland, Wayland puro…): con un editor
-        // abierto, mantener el comportamiento de siempre (no soltar); sin editor, sí soltar.
-        assert!(is_window_focus_ours(false, None, true));
-        assert!(!is_window_focus_ours(false, None, false));
+        assert!(!is_window_focus_ours(false, Some(false), true, false));
+        assert!(!is_window_focus_ours(false, Some(false), false, false));
+        // No se pudo saber el PID activo (sin X11/XWayland, Wayland puro…) con el audio aún
+        // puesto: con un editor abierto, mantener el comportamiento de siempre (no soltar); sin
+        // editor, sí soltar.
+        assert!(is_window_focus_ours(false, None, true, false));
+        assert!(!is_window_focus_ours(false, None, false, false));
+        // Con el audio ya soltado, una lectura "no se sabe" nunca debe recuperarlo de golpe sin
+        // el margen de espera, ni siquiera con un editor todavía abierto (ver bug del aviso falso
+        // de "se cerró inesperadamente" al recuperar el foco).
+        assert!(!is_window_focus_ours(false, None, true, true));
+        assert!(!is_window_focus_ours(false, None, false, true));
+        // Pero una confirmación real (PID nuestro, o el propio egui diciendo que tiene el foco)
+        // sí debe recuperarlo aunque esté soltado.
+        assert!(is_window_focus_ours(false, Some(true), true, true));
+        assert!(is_window_focus_ours(true, None, true, true));
     }
 
     #[test]

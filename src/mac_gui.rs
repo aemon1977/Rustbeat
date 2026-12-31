@@ -125,19 +125,23 @@ impl HostWindow {
 /// en teoría, para uno local (comparte proceso con la ventana principal): no hace falta
 /// distinguir los dos casos, ambos acaban comparándose contra el mismo `std::process::id()` o el
 /// PID del hijo remoto en `Rack::is_our_window`.
-pub fn foreground_pid() -> Option<u32> {
+pub fn foreground() -> crate::focus::Foreground {
     unsafe {
         let get_id: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const () as usize);
         let workspace = get_id(class("NSWorkspace"), sel("sharedWorkspace"));
         if workspace.is_null() {
-            return None;
+            return crate::focus::Foreground::Unknown;
         }
         let app = get_id(workspace, sel("frontmostApplication"));
         if app.is_null() {
-            return None;
+            return crate::focus::Foreground::Unknown;
         }
         let get_pid: extern "C" fn(Id, Sel) -> i32 = std::mem::transmute(objc_msgSend as *const () as usize);
         let pid = get_pid(app, sel("processIdentifier"));
-        (pid > 0).then_some(pid as u32)
+        if pid > 0 {
+            crate::focus::Foreground::Pid(pid as u32)
+        } else {
+            crate::focus::Foreground::Unknown
+        }
     }
 }
