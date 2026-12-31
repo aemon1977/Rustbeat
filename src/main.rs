@@ -243,6 +243,92 @@ fn asio_shared_input() -> bool {
     cfg!(all(windows, feature = "asio")) && audio_settings::Settings::load().use_asio
 }
 
+/// Diagnóstico de línea de comandos (`rustbeat --asio-probe`), sin ventana: reproduce la secuencia
+/// sospechosa (salida ya sonando, luego se abre la entrada) fuera de la GUI, para comprobar si abrir
+/// la entrada mientras la salida ya está en marcha la mata bajo ASIO real. Escribe en stdout y en
+/// `asio_probe.log` junto al binario.
+fn asio_probe() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let log_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("asio_probe.log")))
+        .unwrap_or_else(|| "asio_probe.log".into());
+    let mut log = std::fs::File::create(&log_path).expect("no se pudo crear asio_probe.log");
+    macro_rules! line {
+        ($($arg:tt)*) => {{
+            let s = format!($($arg)*);
+            println!("{s}");
+            let _ = writeln!(log, "{s}");
+        }};
+    }
+    line!("=== asio-probe ===");
+    line!("asio_shared_input() = {}", asio_shared_input());
+
+    line!("-- abriendo motor de salida --");
+    let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
+    line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
+    audio.send(audio::AudioCommand::Play);
+
+    fn watch_report(label: &str, audio: &audio::AudioEngineHandle, secs: u64) -> String {
+        let start_step = audio.telemetry.playhead_step();
+        let start_xruns = audio
+            .telemetry
+            .xruns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let start_errors = audio
+            .telemetry
+            .stream_errors
+            .load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(secs));
+        let end_step = audio.telemetry.playhead_step();
+        let end_xruns = audio
+            .telemetry
+            .xruns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let end_errors = audio
+            .telemetry
+            .stream_errors
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let is_playing = audio
+            .telemetry
+            .is_playing
+            .load(std::sync::atomic::Ordering::Relaxed);
+        format!(
+            "[{label}] playhead {start_step:.3} -> {end_step:.3} (avanzó: {}), is_playing={is_playing}, xruns {start_xruns}->{end_xruns}, errores {start_errors}->{end_errors}",
+            end_step != start_step
+        )
+    }
+
+    line!("{}", watch_report("solo salida, antes de abrir entrada", &audio, 2));
+
+    line!("-- abriendo entrada (con la salida ya sonando) --");
+    let t0 = Instant::now();
+    match input::Recorder::start_with_monitor(None, true) {
+        Ok(rec) => {
+            line!(
+                "entrada abierta en {:?}: {} ({} canales, {} Hz){}",
+                t0.elapsed(),
+                rec.device_name,
+                rec.channels,
+                rec.sample_rate,
+                rec.buffer_warning
+                    .as_ref()
+                    .map(|w| format!(" — aviso: {w}"))
+                    .unwrap_or_default()
+            );
+            line!("{}", watch_report("salida, justo tras abrir la entrada", &audio, 2));
+            std::thread::sleep(Duration::from_millis(500));
+            let level = rec.level();
+            let dropped = rec.dropped_now();
+            line!("nivel de entrada tras ~2.5s: {level:.4}, frames perdidos: {dropped}");
+            line!("{}", watch_report("salida, unos segundos después", &audio, 2));
+        }
+        Err(e) => line!("ERROR al abrir la entrada: {e}"),
+    }
+    line!("=== fin de la prueba, log en {} ===", log_path.display());
+}
+
 /// Si el foco real está dentro de Rustbeat ahora mismo (ver `handle_auto_close`).
 /// - `main_focused`: lo que dice egui de su propia ventana principal.
 /// - `foreground_is_ours`: si se pudo saber el PID de la ventana activa del sistema operativo,
@@ -1074,12 +1160,7 @@ impl FlRustStudioApp {
         // compartido) se saca aquí, antes de cualquier llamada que pida `&mut self` entero: la
         // referencia no puede seguir viva hasta `self.sync_audio()` de más abajo.
         let (channels, device_name, buffer_warning) = match opened {
-            Ok(recorder) => {
-                if shared {
-                    recorder.begin_take();
-                }
-                (recorder.channels, recorder.device_name.clone(), recorder.buffer_warning.clone())
-            }
+            Ok(recorder) => (recorder.channels, recorder.device_name.clone(), recorder.buffer_warning.clone()),
             Err(e) => {
                 self.hint = format!("No se pudo grabar: {e}");
                 return;
@@ -1107,14 +1188,18 @@ impl FlRustStudioApp {
                     right: (channels > 1).then_some(1),
                 });
             }
-            let validation = owned
+            let active = owned
                 .as_ref()
                 .or(self.monitor_input.as_ref())
-                .expect("se acaba de abrir/reutilizar un flujo de entrada")
-                .validate_routes(&routes);
-            if let Err(error) = validation {
+                .expect("se acaba de abrir/reutilizar un flujo de entrada");
+            if let Err(error) = active.validate_routes(&routes) {
                 self.hint = error;
                 return;
+            }
+            // Solo tras validar las rutas: si falla, el flujo persistente no debe quedar «armado»
+            // con `begin_take()` acumulando muestras de una toma que nunca llegó a arrancar.
+            if shared {
+                active.begin_take();
             }
             let playing = self
                 .audio
@@ -2908,6 +2993,10 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(2)
             }
         }
+    }
+    if std::env::args().nth(1).as_deref() == Some("--asio-probe") {
+        asio_probe();
+        std::process::exit(0);
     }
     if std::env::var_os("RUSTBEAT_CHILD").is_none() && std::env::var_os("RUSTBEAT_NO_SUPERVISOR").is_none() {
         supervise();
