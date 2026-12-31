@@ -410,6 +410,31 @@ fn analyze_samples(line: &mut dyn FnMut(&str), label: &str, samples: &[f32]) {
     ));
 }
 
+/// Vuelca una toma capturada a un WAV junto al ejecutable, para poder bajarla y analizar la
+/// forma de onda real (periodicidad, en qué instante exacto cae a silencio, etc.) en vez de
+/// fiarse solo del pico/RMS global.
+fn dump_captured_wav(line: &mut dyn FnMut(&str), label: &str, interleaved: &[f32], channels: usize, sample_rate: u32) {
+    if channels == 0 || interleaved.is_empty() {
+        line(&format!("[{label}] sin muestras que volcar a WAV"));
+        return;
+    }
+    let mut per_channel: Vec<Vec<f32>> = vec![Vec::with_capacity(interleaved.len() / channels); channels];
+    for frame in interleaved.chunks(channels) {
+        for (ch, &s) in frame.iter().enumerate() {
+            per_channel[ch].push(s);
+        }
+    }
+    let refs: Vec<&[f32]> = per_channel.iter().map(|v| v.as_slice()).collect();
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(format!("asio_probe_{label}.wav"))))
+        .unwrap_or_else(|| format!("asio_probe_{label}.wav").into());
+    match wav::write_wav_channels(&path, sample_rate, &refs, wav::Depth::Float32) {
+        Ok(()) => line(&format!("[{label}] WAV escrito en {}", path.display())),
+        Err(e) => line(&format!("[{label}] ERROR al escribir el WAV: {e}")),
+    }
+}
+
 /// Prueba directamente con `asio-sys`, sin pasar por `cpal`: registra el callback de eventos del
 /// driver (`add_event_callback`) ANTES de arrancar, para ver si el driver manda un
 /// `kAsioResetRequest`/`kAsioResyncRequest` justo al empezar — cpal ignora esos mensajes a
@@ -669,12 +694,13 @@ fn asio_probe(mode: String) {
                 std::thread::sleep(Duration::from_millis(500));
                 let (raw_e, raw_x) = raw_driver_counts();
                 line!(
-                    "[R toma1 t={}ms] callbacks_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={}",
+                    "[R toma1 t={}ms] callbacks_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={} dropped_hasta_ahora={}",
                     (i + 1) * 500,
                     audio.telemetry.output_callbacks.load(Ordering::Relaxed),
                     raw_e,
                     raw_x,
-                    rec.xruns_now()
+                    rec.xruns_now(),
+                    rec.dropped_now()
                 );
             }
             let (captured1, dropped1) = rec.end_take();
@@ -685,18 +711,20 @@ fn asio_probe(mode: String) {
                 dropped1,
                 peak1
             );
+            dump_captured_wav(&mut |s: &str| line!("{s}"), "toma1", &captured1, rec.channels, rec.sample_rate);
 
             rec.begin_take();
             for i in 0..6 {
                 std::thread::sleep(Duration::from_millis(500));
                 let (raw_e, raw_x) = raw_driver_counts();
                 line!(
-                    "[R toma2 t={}ms] callbacks_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={}",
+                    "[R toma2 t={}ms] callbacks_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={} dropped_hasta_ahora={}",
                     (i + 1) * 500,
                     audio.telemetry.output_callbacks.load(Ordering::Relaxed),
                     raw_e,
                     raw_x,
-                    rec.xruns_now()
+                    rec.xruns_now(),
+                    rec.dropped_now()
                 );
             }
             let (captured2, dropped2) = rec.end_take();
@@ -707,6 +735,7 @@ fn asio_probe(mode: String) {
                 dropped2,
                 peak2
             );
+            dump_captured_wav(&mut |s: &str| line!("{s}"), "toma2", &captured2, rec.channels, rec.sample_rate);
         }
 
         // B: motor completo de Rustbeat (se deja para comparar, ya con los contadores crudos).
