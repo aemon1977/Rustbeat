@@ -115,11 +115,25 @@ pub struct MidiHub {
     clock_tx: Sender<(std::time::Instant, ClockEvent)>,
 }
 
+/// Tamaño de la cola de reloj/transporte (ver `MidiHub::clock`).
+const CLOCK_QUEUE_CAPACITY: usize = 256;
+/// Hueco que se deja siempre libre para Start/Continue/Stop: por debajo de este margen se dejan
+/// de aceptar ticks nuevos (perder alguno no importa, hay otros 23 en el mismo pulso de negra),
+/// para que una ráfaga larga de ticks durante un bloqueo de la interfaz (p. ej. un diálogo nativo
+/// de archivo) no pueda desalojar un Stop que ya estaba en cola.
+const CLOCK_TRANSPORT_RESERVE: usize = 8;
+
+/// Un tick se descarta sin más si la cola está cerca de llenarse; Start/Continue/Stop siempre se
+/// intentan mandar (hay hueco reservado para ellos, ver `CLOCK_TRANSPORT_RESERVE`).
+fn should_queue_clock_event(event: ClockEvent, queue_len: usize) -> bool {
+    event != ClockEvent::Tick || queue_len < CLOCK_QUEUE_CAPACITY - CLOCK_TRANSPORT_RESERVE
+}
+
 impl MidiHub {
     pub fn new(audio_tx: Sender<AudioCommand>) -> Self {
         let (events_tx, events) = unbounded();
         let (controls_tx, controls) = crossbeam_channel::bounded(1024);
-        let (clock_tx, clock) = crossbeam_channel::bounded(256);
+        let (clock_tx, clock) = crossbeam_channel::bounded(CLOCK_QUEUE_CAPACITY);
         let mut hub = Self {
             connections: Vec::new(),
             ports: Vec::new(),
@@ -179,7 +193,6 @@ impl MidiHub {
             let (audio, ui) = (audio_tx.clone(), self.events_tx.clone());
             let (controls, overflow) = (self.controls_tx.clone(), self.controls.clone());
             let clock = self.clock_tx.clone();
-            let clock_overflow = self.clock.clone();
             let connection = input.connect(
                 &port,
                 "rustbeat-in",
@@ -187,11 +200,9 @@ impl MidiHub {
                     if is_sync_source {
                         if let Some(&byte) = msg.first() {
                             if let Some(event) = parse_realtime(byte) {
-                                send_dropping_oldest(
-                                    &clock,
-                                    &clock_overflow,
-                                    (std::time::Instant::now(), event),
-                                );
+                                if should_queue_clock_event(event, clock.len()) {
+                                    let _ = clock.try_send((std::time::Instant::now(), event));
+                                }
                                 return;
                             }
                         }
@@ -658,6 +669,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_is_always_queued_even_when_a_tick_flood_fills_the_reserve() {
+        // Con la cola llena de ticks (incluso justo hasta el límite del hueco reservado),
+        // Start/Continue/Stop siempre deben poder encolarse; un tick nuevo en ese punto, no.
+        for len in [0, CLOCK_QUEUE_CAPACITY - CLOCK_TRANSPORT_RESERVE - 1, CLOCK_QUEUE_CAPACITY - 1] {
+            assert!(should_queue_clock_event(ClockEvent::Stop, len), "len={len}");
+            assert!(should_queue_clock_event(ClockEvent::Start, len), "len={len}");
+            assert!(should_queue_clock_event(ClockEvent::Continue, len), "len={len}");
+        }
+        assert!(should_queue_clock_event(
+            ClockEvent::Tick,
+            CLOCK_QUEUE_CAPACITY - CLOCK_TRANSPORT_RESERVE - 1
+        ));
+        assert!(!should_queue_clock_event(
+            ClockEvent::Tick,
+            CLOCK_QUEUE_CAPACITY - CLOCK_TRANSPORT_RESERVE
+        ));
+    }
 
     #[test]
     fn send_dropping_oldest_never_loses_the_newest_item_once_the_queue_is_full() {

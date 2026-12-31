@@ -294,19 +294,21 @@ mod tests {
     #[test]
     fn mismatched_input_and_output_rates_are_converted_before_comparing() {
         // Entrada a 96kHz, salida a 48kHz: un bloque de salida de 2048 frames equivale a 4096
-        // frames de entrada. Sin la conversión, se compararían en bruto y se recortaría un
-        // retardo sano (de hasta justo bajo 4096 + margen) como si el margen sano fuera solo
-        // 2048 + margen.
+        // frames de entrada. `note_input_block` se deja pequeño (64) para que no sea él quien
+        // domine el margen sano: si no se convirtiera `output_block_frames` a frames de entrada,
+        // el margen sano saldría de 2048 (la salida sin convertir) en vez de 4096, y este retardo
+        // -- sano de verdad una vez convertido -- se recortaría de más.
         let (tx, mut rx) = bridge();
-        tx.note_input_block(4096);
+        tx.note_input_block(64);
         tx.note_input_rate(96000);
-        for _ in 0..3500 {
+        let sent = 2048 + DRIFT_MARGIN_FRAMES + TRIM_HYSTERESIS_FRAMES + 1;
+        for _ in 0..sent {
             tx.send(frame(0.25, 96000));
         }
         rx.prepare(2048, 48000);
         assert_eq!(
             rx.rx.len(),
-            3500,
+            sent,
             "un retardo sano en frames de entrada no debe recortarse solo por mirar frames de salida sin convertir"
         );
     }

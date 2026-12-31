@@ -901,7 +901,13 @@ impl FlRustStudioApp {
             self.audio
                 .send(AudioCommand::SetMonitor(Some(Box::new(reader))));
         }
-        if wanted && self.recorder.is_none() && self.monitor_input.is_none() && !self.monitor_failed
+        if wanted
+            && self.recorder.is_none()
+            && self.monitor_input.is_none()
+            && !self.monitor_failed
+            // Si «cierre automático» acaba de soltar la entrada, no reabrirla aquí mismo en el
+            // siguiente fotograma: volvería a quedar abierta pese a haber perdido el foco.
+            && !self.audio_released_for_focus
         {
             match input::Recorder::start_with_monitor(self.monitor_feed.clone(), false) {
                 Ok(input) => {

@@ -1461,6 +1461,17 @@ impl AudioCore {
                                     v.trigger_release();
                                 }
                             }
+                            // Los plugins alojados (CLAP/VST3) no distinguen voces por note_id,
+                            // solo por tecla MIDI: soltar esa tecla o el plugin recibiría un
+                            // segundo note_on mientras el primero sigue vivo por su cuenta.
+                            if matches!(ch.instrument, ChannelInstrument::Clap(_)) {
+                                if let Some(instrument) = self.instruments.get_mut(&ch.id) {
+                                    let key = (note.pitch as f32 + self.project.master_pitch)
+                                        .round()
+                                        .clamp(0.0, 127.0) as u8;
+                                    instrument.release_live(key);
+                                }
+                            }
                             self.trigger_channel_event(ch, note.pitch, note.velocity, note.pan, remaining, Some(note.id));
                         }
                     }
