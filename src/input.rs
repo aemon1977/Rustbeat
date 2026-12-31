@@ -72,6 +72,16 @@ pub enum ClockEvent {
     Stop,
 }
 
+/// Manda `item`; si la cola está llena, descarta el elemento más viejo en vez del nuevo y
+/// reintenta. Así una ráfaga de eventos frecuentes (ticks de reloj, CCs) no se come un evento
+/// más importante y menos frecuente (Start/Continue/Stop) que llega justo cuando está llena.
+fn send_dropping_oldest<T>(tx: &Sender<T>, rx: &Receiver<T>, item: T) {
+    if let Err(crossbeam_channel::TrySendError::Full(item)) = tx.try_send(item) {
+        let _ = rx.try_recv();
+        let _ = tx.try_send(item);
+    }
+}
+
 fn parse_realtime(byte: u8) -> Option<ClockEvent> {
     match byte {
         0xf8 => Some(ClockEvent::Tick),
@@ -169,6 +179,7 @@ impl MidiHub {
             let (audio, ui) = (audio_tx.clone(), self.events_tx.clone());
             let (controls, overflow) = (self.controls_tx.clone(), self.controls.clone());
             let clock = self.clock_tx.clone();
+            let clock_overflow = self.clock.clone();
             let connection = input.connect(
                 &port,
                 "rustbeat-in",
@@ -176,7 +187,11 @@ impl MidiHub {
                     if is_sync_source {
                         if let Some(&byte) = msg.first() {
                             if let Some(event) = parse_realtime(byte) {
-                                let _ = clock.try_send((std::time::Instant::now(), event));
+                                send_dropping_oldest(
+                                    &clock,
+                                    &clock_overflow,
+                                    (std::time::Instant::now(), event),
+                                );
                                 return;
                             }
                         }
@@ -184,12 +199,7 @@ impl MidiHub {
                     if let Some(message) = parse_message(msg) {
                         let _ = audio.send(AudioCommand::MidiInput(message));
                         if message.status & 0xf0 == 0xb0 {
-                            if let Err(crossbeam_channel::TrySendError::Full(message)) =
-                                controls.try_send(message)
-                            {
-                                let _ = overflow.try_recv();
-                                let _ = controls.try_send(message);
-                            }
+                            send_dropping_oldest(&controls, &overflow, message);
                         }
                         if let Some(n) = parse_midi(msg) {
                             let _ = ui.send(n);
@@ -648,6 +658,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_dropping_oldest_never_loses_the_newest_item_once_the_queue_is_full() {
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        send_dropping_oldest(&tx, &rx, 1);
+        send_dropping_oldest(&tx, &rx, 2);
+        // Llena: el siguiente envío debe descartar el 1 (el más viejo), no el 3 (el que llega).
+        send_dropping_oldest(&tx, &rx, 3);
+        assert_eq!(rx.try_recv(), Ok(2));
+        assert_eq!(rx.try_recv(), Ok(3));
+    }
 
     #[test]
     fn capture_instant_recovers_the_same_real_start_whether_the_stamp_lands_on_the_first_block_or_a_later_one() {
