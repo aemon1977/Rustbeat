@@ -247,9 +247,48 @@ fn asio_shared_input() -> bool {
 /// sospechosa (salida ya sonando, luego se abre la entrada) fuera de la GUI, para comprobar si abrir
 /// la entrada mientras la salida ya está en marcha la mata bajo ASIO real. Escribe en stdout y en
 /// `asio_probe.log` junto al binario.
+/// Abre una salida cpal cruda (sin pasar por el motor de Rustbeat), escribiendo silencio, con un
+/// contador de cuántas veces entra y cuántas veces termina el callback — para saber si el driver
+/// deja de llamarlo (entradas = salidas, estancado) o si se queda bloqueado dentro (entradas =
+/// salidas + 1).
+fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicU64>), String> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let entries = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let exits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let settings = audio_settings::Settings::load();
+    let device = if let Some(name) = &settings.output_device {
+        audio_settings::find_device(false, name, &settings)
+    } else {
+        None
+    }
+    .ok_or("sin dispositivo de salida configurado")?;
+    let cfg = audio_settings::output_config(&device, &settings)?;
+    if cfg.sample_format() != cpal::SampleFormat::F32 {
+        return Err(format!("sonda cruda solo admite F32, el dispositivo pidió {:?}", cfg.sample_format()));
+    }
+    let channels = cfg.channels() as usize;
+    let (e1, e2) = (entries.clone(), exits.clone());
+    let stream = device
+        .build_output_stream(
+            cfg.into(),
+            move |data: &mut [f32], _| {
+                e1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                data.fill(0.0);
+                e2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+            move |err| eprintln!("[sonda cruda] error de salida: {err}"),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    let _ = channels;
+    Ok((stream, entries, exits))
+}
+
 fn asio_probe() {
     use std::io::Write;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
     let log_path = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("asio_probe.log")))
@@ -265,74 +304,64 @@ fn asio_probe() {
     line!("=== asio-probe ===");
     line!("asio_shared_input() = {}", asio_shared_input());
 
-    line!("-- abriendo motor de salida (sin reproducir todavía) --");
+    // --- A: salida cruda (sin motor de Rustbeat), sola, 5s ---
+    line!("-- A: salida cruda sola, 5s --");
+    match raw_output_probe() {
+        Ok((_stream, entries, exits)) => {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(500));
+                line!(
+                    "[A] entradas={} salidas={}",
+                    entries.load(Ordering::Relaxed),
+                    exits.load(Ordering::Relaxed)
+                );
+            }
+
+            // --- D: con la salida cruda todavía sonando, abrir una entrada cruda también ---
+            line!("-- D: abriendo entrada cruda con la salida cruda ya sonando --");
+            match input::Recorder::start_with_monitor(None, true) {
+                Ok(rec) => {
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(500));
+                        line!(
+                            "[D] entradas_salida={} salidas_salida={}, nivel_entrada={:.4}, perdidos={}",
+                            entries.load(Ordering::Relaxed),
+                            exits.load(Ordering::Relaxed),
+                            rec.level(),
+                            rec.dropped_now()
+                        );
+                    }
+                }
+                Err(e) => line!("[D] ERROR al abrir la entrada cruda: {e}"),
+            }
+        }
+        Err(e) => line!("[A] ERROR: {e}"),
+    }
+
+    // --- B: motor completo de Rustbeat, Play retrasado 2s, 5s de conteo ---
+    line!("-- B: motor de Rustbeat (AudioEngineHandle), Play tras 2s --");
     let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
     line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
-
-    line!("-- abriendo entrada ANTES de reproducir (entrada y salida juntas) --");
-    let t0 = Instant::now();
-    let rec = match input::Recorder::start_with_monitor(None, true) {
-        Ok(rec) => {
-            line!(
-                "entrada abierta en {:?}: {} ({} canales, {} Hz){}",
-                t0.elapsed(),
-                rec.device_name,
-                rec.channels,
-                rec.sample_rate,
-                rec.buffer_warning
-                    .as_ref()
-                    .map(|w| format!(" — aviso: {w}"))
-                    .unwrap_or_default()
-            );
-            Some(rec)
-        }
-        Err(e) => {
-            line!("ERROR al abrir la entrada: {e}");
-            None
-        }
-    };
-
-    line!("-- ahora sí, reproduciendo --");
-    audio.send(audio::AudioCommand::Play);
-
-    fn watch_report(label: &str, audio: &audio::AudioEngineHandle, secs: u64) -> String {
-        let start_step = audio.telemetry.playhead_step();
-        let start_xruns = audio
-            .telemetry
-            .xruns
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let start_errors = audio
-            .telemetry
-            .stream_errors
-            .load(std::sync::atomic::Ordering::Relaxed);
-        std::thread::sleep(Duration::from_secs(secs));
-        let end_step = audio.telemetry.playhead_step();
-        let end_xruns = audio
-            .telemetry
-            .xruns
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let end_errors = audio
-            .telemetry
-            .stream_errors
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let is_playing = audio
-            .telemetry
-            .is_playing
-            .load(std::sync::atomic::Ordering::Relaxed);
-        format!(
-            "[{label}] playhead {start_step:.3} -> {end_step:.3} (avanzó: {}), is_playing={is_playing}, xruns {start_xruns}->{end_xruns}, errores {start_errors}->{end_errors}",
-            end_step != start_step
-        )
-    }
-
-    line!("{}", watch_report("justo tras Play (entrada ya estaba abierta)", &audio, 2));
-    if let Some(rec) = &rec {
+    for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(500));
-        let level = rec.level();
-        let dropped = rec.dropped_now();
-        line!("nivel de entrada tras ~2.5s: {level:.4}, frames perdidos: {dropped}");
+        line!(
+            "[B antes de Play] callbacks={}",
+            audio.telemetry.output_callbacks.load(Ordering::Relaxed)
+        );
     }
-    line!("{}", watch_report("unos segundos después", &audio, 2));
+    line!("-- B: enviando Play --");
+    audio.send(audio::AudioCommand::Play);
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(500));
+        line!(
+            "[B tras Play] callbacks={}, is_playing={}, xruns={}, errores={}",
+            audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+            audio.telemetry.is_playing.load(Ordering::Relaxed),
+            audio.telemetry.xruns.load(Ordering::Relaxed),
+            audio.telemetry.stream_errors.load(Ordering::Relaxed)
+        );
+    }
+
     line!("=== fin de la prueba, log en {} ===", log_path.display());
 }
 

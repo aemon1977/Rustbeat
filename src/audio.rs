@@ -150,6 +150,9 @@ pub struct AudioTelemetry {
     pub xruns: AtomicU32,
     pub stream_errors: AtomicU32,
     pub buffer_frames: AtomicU32,
+    /// Veces que se ha invocado el callback de salida desde que arrancó el motor (diagnóstico:
+    /// ver `rustbeat --asio-probe`). Se incrementa siempre, independientemente de `is_playing`.
+    pub output_callbacks: std::sync::atomic::AtomicU64,
     /// Retardo (en frames de entrada) que de verdad guarda la cola del monitor; 0 si no hay monitor activo
     pub monitor_queue_frames: AtomicU32,
     /// Frames perdidos por desbordamiento del canal del monitor (cola llena) desde que arrancó el motor
@@ -258,6 +261,7 @@ impl AudioTelemetry {
             xruns: AtomicU32::new(0),
             stream_errors: AtomicU32::new(0),
             buffer_frames: AtomicU32::new(0),
+            output_callbacks: std::sync::atomic::AtomicU64::new(0),
             monitor_queue_frames: AtomicU32::new(0),
             monitor_lost_frames: AtomicU32::new(0),
             device_channels: AtomicU32::new(0),
@@ -3292,6 +3296,7 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     dev.build_output_stream(
         cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            tel_cb.output_callbacks.fetch_add(1, Ordering::Relaxed);
             let start_t = std::time::Instant::now();
             if !priority_applied {
                 // Con prioridad 0 ("Normal") no se toca nada: `apply_audio_thread_priority(0)`
