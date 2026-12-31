@@ -1873,6 +1873,11 @@ impl eframe::App for FlRustStudioApp {
                     .telemetry
                     .safe_overload_active
                     .load(std::sync::atomic::Ordering::Relaxed),
+                asio_active: self
+                    .audio
+                    .telemetry
+                    .using_asio
+                    .load(std::sync::atomic::Ordering::Relaxed),
             };
             if !dialog.show(
                 ctx,

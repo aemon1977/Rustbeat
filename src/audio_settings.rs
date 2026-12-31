@@ -627,11 +627,21 @@ fn choose_input_config(
     settings: &Settings,
 ) -> Result<(cpal::SupportedStreamConfig, Option<String>), String> {
     let config = match settings.sample_rate {
-        Some(rate) if rate != default.sample_rate() => ranges
-            .filter(|r| r.min_sample_rate() <= rate && rate <= r.max_sample_rate())
-            .min_by_key(|r| r.sample_format() != cpal::SampleFormat::F32)
-            .map(|r| r.with_sample_rate(rate))
-            .ok_or_else(|| format!("El dispositivo de entrada no admite {rate} Hz"))?,
+        Some(rate) if rate != default.sample_rate() => {
+            let default_channels = default.channels() as usize;
+            ranges
+                .filter(|r| r.min_sample_rate() <= rate && rate <= r.max_sample_rate())
+                // Primero conservar (al menos) los canales del dispositivo por defecto, luego F32:
+                // sin esto se podía colar un rango mono aunque el dispositivo tuviera más canales.
+                .min_by_key(|r| {
+                    (
+                        (r.channels() as usize) < default_channels,
+                        r.sample_format() != cpal::SampleFormat::F32,
+                    )
+                })
+                .map(|r| r.with_sample_rate(rate))
+                .ok_or_else(|| format!("El dispositivo de entrada no admite {rate} Hz"))?
+        }
         _ => default,
     };
     let warning = match settings.buffer_frames {
@@ -736,6 +746,10 @@ pub struct LiveTelemetry {
     pub priority_status: u8,
     /// «Safe overloads» está cediendo la prioridad ahora mismo porque el callback va justo de tiempo.
     pub safe_overload_active: bool,
+    /// El motor que está sonando ahora mismo abrió de verdad el host ASIO (no solo lo pide
+    /// `Settings.use_asio`, que puede estar marcado sin guardar, o haber fallado al abrir ASIO y
+    /// haber caído a WASAPI). Gatea el botón «Mostrar panel ASIO».
+    pub asio_active: bool,
 }
 
 impl Dialog {
@@ -1111,12 +1125,11 @@ impl Dialog {
                                     // pintamos siempre como botón, nunca como texto suelto, para
                                     // no sugerir que es solo una etiqueta en las plataformas donde
                                     // no aplica.
-                                    let asio_available = {
-                                        #[cfg(all(windows, feature = "asio"))]
-                                        { self.settings.use_asio }
-                                        #[cfg(not(all(windows, feature = "asio")))]
-                                        { false }
-                                    };
+                                    // El motor activo de verdad, no el ajuste sin guardar: si el
+                                    // usuario acaba de marcar la casilla, o ASIO falló al abrir y
+                                    // se cayó a WASAPI, el panel sigue deshabilitado hasta que el
+                                    // motor realmente abra ASIO (ver `AudioEngineHandle::start`).
+                                    let asio_available = live.asio_active;
                                     let clicked = ui
                                         .add_enabled(asio_available, egui::Button::new("Mostrar panel ASIO"))
                                         .on_disabled_hover_text("Solo disponible con ASIO activado en Windows.")
@@ -1846,6 +1859,32 @@ mod tests {
         let ranges = vec![config_range(44100, 44100, cpal::SupportedBufferSize::Unknown)];
         let (config, _) = choose_input_config(default, ranges.into_iter(), &settings).unwrap();
         assert_eq!(config.sample_rate(), 44100);
+    }
+
+    #[test]
+    fn a_different_sample_rate_keeps_the_default_channel_count_over_f32_format() {
+        // El dispositivo por defecto tiene 2 canales; al cambiar de frecuencia, un rango mono en
+        // F32 no debe ganarle a uno estéreo en un formato distinto (antes solo miraba el formato).
+        let default = stream_config(48000, cpal::SupportedBufferSize::Unknown);
+        let mut settings = Settings::default();
+        settings.sample_rate = Some(44100);
+        let mono_f32 = cpal::SupportedStreamConfigRange::new(
+            1,
+            44100,
+            44100,
+            cpal::SupportedBufferSize::Unknown,
+            cpal::SampleFormat::F32,
+        );
+        let stereo_i16 = cpal::SupportedStreamConfigRange::new(
+            2,
+            44100,
+            44100,
+            cpal::SupportedBufferSize::Unknown,
+            cpal::SampleFormat::I16,
+        );
+        let ranges = vec![mono_f32, stereo_i16];
+        let (config, _) = choose_input_config(default, ranges.into_iter(), &settings).unwrap();
+        assert_eq!(config.channels(), 2, "no debería recortar a mono pudiendo mantener estéreo");
     }
 
     #[test]

@@ -919,6 +919,45 @@ fn slicer_finds_the_hits() {
 }
 
 #[test]
+fn cubic_interpolation_never_reads_outside_the_selected_range() {
+    use crate::dsp::SamplerVoice;
+    // Silencio en [0, 8) y un pico fuerte justo después: con interpolación cúbica, los taps
+    // externos (i0/i3) no deben asomarse fuera del tramo seleccionado para "oler" ese pico.
+    let mut v = vec![0.0f32; 20];
+    for s in v.iter_mut().skip(8) {
+        *s = 1.0;
+    }
+    let buf = Arc::new(SampleBuffer {
+        name: "x".into(),
+        sample_rate: 44100,
+        left: v.clone(),
+        right: v,
+    });
+    let mut voice = SamplerVoice::new(
+        0,
+        buf,
+        60,
+        0.0,
+        0.9,
+        0.0,
+        0.9,
+        0.001,
+        0.05,
+        18000.0,
+        0,
+        44100.0,
+        crate::audio_settings::ResamplingQuality::Cubic,
+    );
+    voice.set_range(0, 8);
+    let mut peak = 0.0f32;
+    while !voice.is_done() {
+        let (l, _) = voice.next_sample(44100.0);
+        peak = peak.max(l.abs());
+    }
+    assert!(peak < 1e-6, "no debería oír nada del tramo [8, 20): peak={peak}");
+}
+
+#[test]
 fn audio_edits_work_on_a_copy() {
     use crate::formats::{AudioEdit, edit_audio};
     let src = SampleBuffer {

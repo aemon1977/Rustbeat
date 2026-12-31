@@ -132,6 +132,9 @@ pub struct Effect {
     transport: Option<crate::instrument::PluginTransport>,
     main_inputs: usize,
     main_outputs: usize,
+    /// `reset()` pedido mientras la UI tenía el mutex del plugin (`try_lock` falló): se aplica en
+    /// cuanto `process` consiga el lock la próxima vez, antes de seguir procesando audio.
+    pending_reset: bool,
 }
 
 impl Effect {
@@ -199,6 +202,7 @@ impl Effect {
             buffers: AudioBuffers::new(inputs, outputs, BLOCK, sample_rate as f64),
             sent: Vec::new(),
             transport: None,
+            pending_reset: false,
         })
     }
 
@@ -215,6 +219,11 @@ impl Effect {
         if let Some(mut plugin) = self.control.plugin.try_lock() {
             let _ = plugin.stop_processing();
             let _ = plugin.start_processing();
+            self.pending_reset = false;
+        } else {
+            // La UI tiene el mutex ahora mismo (p. ej. pintando el editor): no perder el reset
+            // pedido, aplicarlo en cuanto `process` consiga el lock la próxima vez.
+            self.pending_reset = true;
         }
         self.sent.clear();
     }
@@ -260,6 +269,12 @@ impl Effect {
         let Some(mut plugin) = self.control.plugin.try_lock() else {
             return Ok(false);
         };
+        if self.pending_reset {
+            let _ = plugin.stop_processing();
+            let _ = plugin.start_processing();
+            self.pending_reset = false;
+            self.sent.clear();
+        }
         if let Some(transport) = self.transport {
             let _ = plugin.set_tempo(transport.bpm);
             let _ = plugin.set_time_signature(transport.beats_per_bar as i32, 4);

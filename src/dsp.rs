@@ -573,6 +573,10 @@ pub struct SamplerVoice {
     filter_l: SvfFilter,
     filter_r: SvfFilter,
     done: bool,
+    /// Límites del tramo seleccionado (`set_slice`/`set_range`): los taps externos de la
+    /// interpolación cúbica no deben leer fuera de `[start, end)`, aunque la muestra entera sea
+    /// más larga (ver `next_sample`).
+    start: usize,
     end: usize,
     quality: crate::audio_settings::ResamplingQuality,
 }
@@ -604,6 +608,7 @@ impl SamplerVoice {
             source_note: note,
             live: hold_samples == 0,
             midi_bend: 0.0,
+            start: 0,
             end,
             mixer_track,
             sample,
@@ -629,7 +634,8 @@ impl SamplerVoice {
     /// Reproduce solo el trozo `index` de `count`, al tono original más la transposición del canal
     pub fn set_slice(&mut self, index: usize, count: usize, pitch_offset: f32, output_sr: f32) {
         let size = self.sample.left.len() / count.max(1);
-        self.pos = (index * size) as f64;
+        self.start = index * size;
+        self.pos = self.start as f64;
         self.end = (index + 1) * size;
         self.base_pitch = pitch_offset;
         self.speed = 2.0f64.powf(pitch_offset as f64 / 12.0)
@@ -655,6 +661,7 @@ impl SamplerVoice {
     }
 
     pub fn set_range(&mut self, start: usize, end: usize) {
+        self.start = start;
         self.pos = start as f64;
         self.end = end;
     }
@@ -682,8 +689,12 @@ impl SamplerVoice {
             ),
             crate::audio_settings::ResamplingQuality::Cubic => {
                 let len = self.sample.left.len();
-                let i0 = idx.saturating_sub(1);
-                let i3 = (idx + 2).min(len - 1);
+                // Acotados al tramo seleccionado (`start`/`end`), no al tamaño total de la
+                // muestra: si no, un tramo recortado puede oír audio de fuera de su rango justo
+                // en sus bordes.
+                let hi = self.end.min(len).saturating_sub(1);
+                let i0 = idx.saturating_sub(1).max(self.start);
+                let i3 = (idx + 2).min(hi);
                 (
                     catmull_rom(self.sample.left[i0], self.sample.left[idx], self.sample.left[idx + 1], self.sample.left[i3], frac),
                     catmull_rom(self.sample.right[i0], self.sample.right[idx], self.sample.right[idx + 1], self.sample.right[i3], frac),

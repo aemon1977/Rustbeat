@@ -148,6 +148,9 @@ pub struct AudioTelemetry {
     /// «Safe overloads» está cediendo la prioridad ahora mismo porque el callback iba muy justo
     /// de tiempo varias veces seguidas (ver `output_stream`).
     pub safe_overload_active: AtomicBool,
+    /// El motor activo ahora mismo abrió de verdad el host ASIO (no solo lo pide `Settings`: ver
+    /// `AudioEngineHandle::start`). Gatea el botón «Mostrar panel ASIO» en el diálogo de ajustes.
+    pub using_asio: AtomicBool,
 }
 
 /// No se pidió ninguna prioridad especial (nivel 0): comportamiento de siempre.
@@ -237,6 +240,7 @@ impl AudioTelemetry {
             expression: Mutex::new(Vec::new()),
             priority_status: AtomicU8::new(PRIORITY_NORMAL),
             safe_overload_active: AtomicBool::new(false),
+            using_asio: AtomicBool::new(false),
         }
     }
 
@@ -2515,6 +2519,11 @@ impl AudioEngineHandle {
                         cfg.channels,
                         host.id().name()
                     )));
+                    // `HostId::Asio` solo existe compilado con la feature `asio` (ver `preferred_host`).
+                    #[cfg(all(windows, feature = "asio"))]
+                    telemetry
+                        .using_asio
+                        .store(host.id() == cpal::HostId::Asio, Ordering::Relaxed);
                     let stream_res = match format {
                         cpal::SampleFormat::F32 => output_stream::<f32>(
                             &dev,
