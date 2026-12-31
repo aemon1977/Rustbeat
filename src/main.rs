@@ -319,8 +319,19 @@ fn raw_asio_probe(line: &mut dyn FnMut(&str)) {
     });
     let count = Arc::new(AtomicU64::new(0));
     let count_cb = count.clone();
-    driver.add_callback(move |_info| {
+    // PARCHE DIAGNÓSTICO: cpal (stream.rs:554-566) descarta cualquier llamada cuyo
+    // `buffer_index` coincida con el de la anterior, para tolerar drivers que repiten el mismo
+    // índice varias veces por ciclo. Si FL Studio ASIO nunca cambia de índice, esa protección
+    // bloquearía todo menos la primera llamada para siempre — exactamente nuestro síntoma.
+    // Guardamos los primeros valores vistos para comprobarlo directamente.
+    let indices: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+    let indices_cb = indices.clone();
+    driver.add_callback(move |info| {
         count_cb.fetch_add(1, Ordering::Relaxed);
+        let mut v = indices_cb.lock().unwrap();
+        if v.len() < 12 {
+            v.push(info.buffer_index);
+        }
     });
     let channels = match driver.channels() {
         Ok(c) => c,
@@ -346,6 +357,7 @@ fn raw_asio_probe(line: &mut dyn FnMut(&str)) {
             line(&format!("[asio-sys] EVENTO: {e}"));
         }
     }
+    line(&format!("[asio-sys] primeros buffer_index vistos: {:?}", indices.lock().unwrap()));
 }
 
 /// Lee los contadores crudos del callback real del driver (ver `RAW_CALLBACK_ENTRIES`/`_EXITS` en
