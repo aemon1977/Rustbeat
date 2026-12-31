@@ -3,7 +3,7 @@
 //! necesita esa precisión): este hilo solo lee la foto del transporte (`ClockSnapshot`) que el
 //! callback publica una vez por buffer, a su propio ritmo, y decide qué mandar con `advance`.
 use crate::audio::{AudioTelemetry, ClockSnapshot};
-use midir::{MidiOutput, MidiOutputConnection};
+use midir::MidiOutput;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,6 +168,61 @@ fn updates_on_wire(current: bool, msg: Message) -> bool {
     }
 }
 
+/// Cuerpo del hilo emisor, aparte de `MasterSyncSender::start` para poder probarlo de verdad (con
+/// sus `sleep` e instantes reales) sin un puerto MIDI ni un dispositivo: en vez de escribir en una
+/// `MidiOutputConnection`, `send` es cualquier cierre — las pruebas pasan uno que solo apunta los
+/// bytes recibidos.
+fn run_sender(
+    telemetry: &AudioTelemetry,
+    stop: &AtomicBool,
+    flush_notes_off: &AtomicBool,
+    delay: Duration,
+    send_all_notes_off: bool,
+    mut send: impl FnMut(&[u8]),
+) {
+    let mut state = SenderState::new();
+    let mut on_wire = false;
+    // Cola de mensajes ya decididos, pendientes de salir cuando venza su instante (en vez de
+    // bloquear el hilo con `sleep` antes de cada envío, que a tempos altos convertía el offset en
+    // ráfagas y paraba el reloj mientras dormía).
+    let mut queue: VecDeque<(Instant, Message)> = VecDeque::new();
+    while !stop.load(Ordering::Relaxed) {
+        if flush_notes_off.swap(false, Ordering::Relaxed) {
+            send_all_notes_off_and_sound_off_with(&mut send);
+        }
+        let snap = *telemetry.clock.lock();
+        for (due, msg) in advance(&mut state, &snap, delay) {
+            // Nunca adelantar a lo que ya está en cola: mantiene el orden de los mensajes en el
+            // cable aunque el redondeo de punto flotante dé un instante algo antes.
+            let due = queue.back().map_or(due, |&(last, _)| due.max(last));
+            queue.push_back((due, msg));
+        }
+        let now = Instant::now();
+        while queue.front().is_some_and(|&(due, _)| due <= now) {
+            let (_, msg) = queue.pop_front().expect("comprobado arriba con front()");
+            let bytes = msg.to_bytes();
+            send(&bytes[..msg.len()]);
+            on_wire = updates_on_wire(on_wire, msg);
+        }
+        let now = Instant::now();
+        let sleep_for = queue
+            .front()
+            .map_or(Duration::from_millis(2), |&(due, _)| due.saturating_duration_since(now));
+        std::thread::sleep(sleep_for.min(Duration::from_millis(2)));
+    }
+    // Al cerrar: con el transporte "al aire" el dispositivo externo nunca se entera de que
+    // Rustbeat se detuvo si no se le manda Stop aquí — "All notes off" calla las notas, pero no
+    // para a un secuenciador externo que siga el reloj. Mirar `on_wire`, lo que de verdad salió
+    // por el puerto, no `state.running` (lo decidido): un Stop puede seguir en la cola, sin haber
+    // salido todavía, si el hilo se cierra justo antes de que venza.
+    if on_wire {
+        send(&Message::Stop.to_bytes()[..1]);
+    }
+    if send_all_notes_off {
+        send_all_notes_off_and_sound_off_with(&mut send);
+    }
+}
+
 pub struct MasterSyncSender {
     stop: Arc<AtomicBool>,
     flush_notes_off: Arc<AtomicBool>,
@@ -191,7 +246,9 @@ impl MasterSyncSender {
             .find(|p| output.port_name(p).as_deref() == Ok(device_name))?;
         let mut connection = output.connect(&port, "rustbeat-sync").ok()?;
         if send_all_notes_off {
-            send_all_notes_off_and_sound_off(&mut connection);
+            send_all_notes_off_and_sound_off_with(&mut |bytes: &[u8]| {
+                let _ = connection.send(bytes);
+            });
         }
         let delay = Duration::from_secs_f32(offset_ms.max(0.0) / 1000.0);
         let stop = Arc::new(AtomicBool::new(false));
@@ -199,47 +256,9 @@ impl MasterSyncSender {
         let stop_thread = stop.clone();
         let flush_thread = flush_notes_off.clone();
         let handle = std::thread::spawn(move || {
-            let mut state = SenderState::new();
-            let mut on_wire = false;
-            // Cola de mensajes ya decididos, pendientes de salir cuando venza su instante (en vez
-            // de bloquear el hilo con `sleep` antes de cada envío, que a tempos altos convertía el
-            // offset en ráfagas y paraba el reloj mientras dormía).
-            let mut queue: VecDeque<(Instant, Message)> = VecDeque::new();
-            while !stop_thread.load(Ordering::Relaxed) {
-                if flush_thread.swap(false, Ordering::Relaxed) {
-                    send_all_notes_off_and_sound_off(&mut connection);
-                }
-                let snap = *telemetry.clock.lock();
-                for (due, msg) in advance(&mut state, &snap, delay) {
-                    // Nunca adelantar a lo que ya está en cola: mantiene el orden de los mensajes
-                    // en el cable aunque el redondeo de punto flotante dé un instante algo antes.
-                    let due = queue.back().map_or(due, |&(last, _)| due.max(last));
-                    queue.push_back((due, msg));
-                }
-                let now = Instant::now();
-                while queue.front().is_some_and(|&(due, _)| due <= now) {
-                    let (_, msg) = queue.pop_front().expect("comprobado arriba con front()");
-                    let bytes = msg.to_bytes();
-                    let _ = connection.send(&bytes[..msg.len()]);
-                    on_wire = updates_on_wire(on_wire, msg);
-                }
-                let now = Instant::now();
-                let sleep_for = queue
-                    .front()
-                    .map_or(Duration::from_millis(2), |&(due, _)| due.saturating_duration_since(now));
-                std::thread::sleep(sleep_for.min(Duration::from_millis(2)));
-            }
-            // Al cerrar: con el transporte "al aire" el dispositivo externo nunca se entera de que
-            // Rustbeat se detuvo si no se le manda Stop aquí — "All notes off" calla las notas,
-            // pero no para a un secuenciador externo que siga el reloj. Mirar `on_wire`, lo que de
-            // verdad salió por el puerto, no `state.running` (lo decidido): un Stop puede seguir en
-            // la cola, sin haber salido todavía, si el hilo se cierra justo antes de que venza.
-            if on_wire {
-                let _ = connection.send(&Message::Stop.to_bytes()[..1]);
-            }
-            if send_all_notes_off {
-                send_all_notes_off_and_sound_off(&mut connection);
-            }
+            run_sender(&telemetry, &stop_thread, &flush_thread, delay, send_all_notes_off, |bytes| {
+                let _ = connection.send(bytes);
+            });
         });
         Some(Self { stop, flush_notes_off, handle: Some(handle) })
     }
@@ -260,10 +279,10 @@ impl Drop for MasterSyncSender {
     }
 }
 
-fn send_all_notes_off_and_sound_off(connection: &mut MidiOutputConnection) {
+fn send_all_notes_off_and_sound_off_with(send: &mut impl FnMut(&[u8])) {
     for channel in 0..16u8 {
-        let _ = connection.send(&[0xb0 | channel, 123, 0]);
-        let _ = connection.send(&[0xb0 | channel, 120, 0]);
+        send(&[0xb0 | channel, 123, 0]);
+        send(&[0xb0 | channel, 120, 0]);
     }
 }
 
@@ -502,5 +521,70 @@ mod tests {
         let at = out[0].0;
         assert!(out.iter().all(|&(d, _)| d == at));
         assert!(at <= seek_snapshot.end_at);
+    }
+
+    /// Las dos pruebas de abajo corren `run_sender` de verdad, en su propio hilo, con sus
+    /// `sleep`/instantes reales — nada de llamar a `advance` a mano — para que un cambio que
+    /// rompiera algo entre `SenderState::running` (decidido) y lo que de verdad sale por `send`
+    /// (`on_wire`) no pueda esconderse detrás de una prueba que solo ejercita `advance`.
+    #[test]
+    fn shutdown_sends_stop_for_a_message_still_queued_when_the_stop_flag_flips() {
+        let telemetry = AudioTelemetry::new("prueba".into());
+        let stop = AtomicBool::new(false);
+        let flush = AtomicBool::new(false);
+        let sent: parking_lot::Mutex<Vec<Vec<u8>>> = parking_lot::Mutex::new(Vec::new());
+        // 200ms de retardo: así el Stop que decide `advance` al ver `running: false` se queda un
+        // rato en la cola, sin mandar todavía, cuando se baja la bandera de parada del hilo.
+        let delay = Duration::from_millis(200);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                run_sender(&telemetry, &stop, &flush, delay, false, |bytes: &[u8]| {
+                    sent.lock().push(bytes.to_vec());
+                });
+            });
+            *telemetry.clock.lock() =
+                ClockSnapshot { running: true, epoch: 1, origin: 0.0, position: 0.0, steps: 0.0, steps_per_sec: 100.0, end_at: Instant::now() };
+            let deadline = Instant::now() + Duration::from_millis(600);
+            while sent.lock().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(sent.lock().first().cloned(), Some(vec![0xfa]), "debe haber salido ya el Start real, con su retardo");
+            *telemetry.clock.lock() =
+                ClockSnapshot { running: false, epoch: 1, origin: 0.0, position: 1.0, steps: 1.0, steps_per_sec: 100.0, end_at: Instant::now() };
+            // el hilo ya ha visto el `running: false` y decidido un Stop, pero con 200ms de
+            // retardo todavía no le toca salir — justo lo que antes hacía que se perdiera.
+            std::thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::Relaxed);
+            handle.join().unwrap();
+        });
+        let last = sent.lock().last().cloned();
+        assert_eq!(last, Some(vec![0xfc]), "el Stop final del cierre debe salir aunque el que decidió `advance` siguiera en cola sin mandar");
+    }
+
+    #[test]
+    fn mid_song_start_sends_the_spp_as_one_atomic_three_byte_message_then_continue() {
+        let telemetry = AudioTelemetry::new("prueba".into());
+        let stop = AtomicBool::new(false);
+        let flush = AtomicBool::new(false);
+        let sent: parking_lot::Mutex<Vec<Vec<u8>>> = parking_lot::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                run_sender(&telemetry, &stop, &flush, Duration::ZERO, false, |bytes: &[u8]| {
+                    sent.lock().push(bytes.to_vec());
+                });
+            });
+            *telemetry.clock.lock() =
+                ClockSnapshot { running: true, epoch: 1, origin: 40.0, position: 40.0, steps: 0.0, steps_per_sec: 100.0, end_at: Instant::now() };
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while sent.lock().len() < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.store(true, Ordering::Relaxed);
+            handle.join().unwrap();
+        });
+        let sent = sent.lock();
+        assert!(sent.len() >= 2, "deben haber salido al menos el SPP y el Continue");
+        assert_eq!(sent[0], vec![0xf2, 40, 0], "el SPP debe salir como un único envío de 3 bytes, no tres mensajes de 1");
+        assert_eq!(sent[1], vec![0xfb]);
     }
 }
