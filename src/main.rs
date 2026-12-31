@@ -306,11 +306,13 @@ fn raw_output_probe(sine: bool) -> Result<(cpal::Stream, std::sync::Arc<std::syn
 }
 
 /// Captura, por loopback WASAPI, lo que de verdad sale por el dispositivo de salida por
-/// defecto del sistema — medición directa e independiente de ASIO/cpal, en vez de deducir por
-/// contadores lo que está sonando de verdad. Requiere que el dispositivo de salida de FL
-/// Studio ASIO sea el mismo que el de salida por defecto de Windows.
+/// defecto del sistema NO tiene por qué ser el mismo que usa FL Studio ASIO por debajo (su
+/// panel de control elige el dispositivo físico real, y `audio_settings` solo guarda el
+/// nombre del driver ASIO, "FL Studio ASIO", nunca el dispositivo físico): abre loopback en
+/// TODOS los dispositivos de salida WASAPI a la vez y deja que el pico de cada uno diga cuál
+/// es el que de verdad está recibiendo el audio.
 #[cfg(windows)]
-fn wasapi_loopback_probe(line: &mut dyn FnMut(&str), seconds: u64) -> Vec<f32> {
+fn wasapi_loopback_probe(line: &mut dyn FnMut(&str), seconds: u64) -> Vec<(String, Vec<f32>)> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -322,52 +324,62 @@ fn wasapi_loopback_probe(line: &mut dyn FnMut(&str), seconds: u64) -> Vec<f32> {
             return Vec::new();
         }
     };
-    let device = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            line("[loopback] no hay dispositivo de salida WASAPI por defecto");
-            return Vec::new();
-        }
-    };
-    let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
-    let config = match device.default_output_config() {
-        Ok(c) => c,
+    let devices = match host.output_devices() {
+        Ok(d) => d,
         Err(e) => {
-            line(&format!("[loopback] ERROR al pedir la configuración: {e}"));
+            line(&format!("[loopback] ERROR al listar dispositivos: {e}"));
             return Vec::new();
         }
     };
-    line(&format!("[loopback] dispositivo: {name} ({:?})", config));
-    if config.sample_format() != cpal::SampleFormat::F32 {
-        line(&format!("[loopback] formato {:?} no soportado por esta sonda (solo F32)", config.sample_format()));
-        return Vec::new();
-    }
-    let channels = config.channels() as usize;
-    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let samples_cb = samples.clone();
-    let stream = match device.build_input_stream(
-        config.into(),
-        move |data: &[f32], _| {
-            samples_cb.lock().unwrap().extend_from_slice(data);
-        },
-        |err| eprintln!("[loopback] error de callback: {err}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            line(&format!("[loopback] ERROR al abrir la captura: {e}"));
-            return Vec::new();
+
+    let mut captures: Vec<(String, Arc<Mutex<Vec<f32>>>, cpal::Stream)> = Vec::new();
+    for device in devices {
+        let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
+        let config = match device.default_output_config() {
+            Ok(c) => c,
+            Err(e) => {
+                line(&format!("[loopback] {name}: ERROR al pedir la configuración: {e}"));
+                continue;
+            }
+        };
+        if config.sample_format() != cpal::SampleFormat::F32 {
+            line(&format!("[loopback] {name}: formato {:?} no soportado por esta sonda (solo F32)", config.sample_format()));
+            continue;
         }
-    };
-    if let Err(e) = stream.play() {
-        line(&format!("[loopback] ERROR al arrancar la captura: {e}"));
-        return Vec::new();
+        let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples_cb = samples.clone();
+        let stream = match device.build_input_stream(
+            config.into(),
+            move |data: &[f32], _| {
+                samples_cb.lock().unwrap().extend_from_slice(data);
+            },
+            |err| eprintln!("[loopback] error de callback: {err}"),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                line(&format!("[loopback] {name}: ERROR al abrir la captura: {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = stream.play() {
+            line(&format!("[loopback] {name}: ERROR al arrancar la captura: {e}"));
+            continue;
+        }
+        line(&format!("[loopback] capturando: {name}"));
+        captures.push((name, samples, stream));
     }
+
     std::thread::sleep(Duration::from_secs(seconds));
-    drop(stream);
-    let v = samples.lock().unwrap().clone();
-    line(&format!("[loopback] capturadas {} muestras ({} canales)", v.len(), channels));
-    v
+
+    let mut results = Vec::new();
+    for (name, samples, stream) in captures {
+        drop(stream);
+        let v = samples.lock().unwrap().clone();
+        line(&format!("[loopback] {name}: capturadas {} muestras", v.len()));
+        results.push((name, v));
+    }
+    results
 }
 
 /// Pico, RMS y el mayor hueco de silencio seguido (para detectar si la mitad de los búferes
@@ -585,16 +597,18 @@ fn asio_probe(mode: String) {
         // reproducir, lo que apuntaría a que solo se rellena una de las dos mitades del búfer
         // ASIO y la otra suena con lo que hubiera antes en esa memoria).
         "l" => {
-            line!("-- L: ASIO con tono de 440Hz (vol. 0.05) + captura por loopback WASAPI --");
+            line!("-- L: ASIO con tono de 440Hz (vol. 0.05) + captura por loopback en TODOS los dispositivos WASAPI --");
             match raw_output_probe(true) {
                 Ok((_stream, _entries, _exits, errors)) => {
                     std::thread::sleep(Duration::from_millis(300));
                     #[cfg(windows)]
                     {
                         let mut emit = |s: &str| line!("{s}");
-                        let samples = wasapi_loopback_probe(&mut emit, 3);
-                        let mut emit2 = |s: &str| line!("{s}");
-                        analyze_samples(&mut emit2, "L-tono", &samples);
+                        let por_dispositivo = wasapi_loopback_probe(&mut emit, 3);
+                        for (name, samples) in &por_dispositivo {
+                            let mut emit2 = |s: &str| line!("{s}");
+                            analyze_samples(&mut emit2, &format!("L-tono/{name}"), samples);
+                        }
                     }
                     for e in errors.lock().unwrap().drain(..) {
                         line!("[L] ERROR asio (tono): {e}");
@@ -603,16 +617,18 @@ fn asio_probe(mode: String) {
                 Err(e) => line!("[L] ERROR al abrir ASIO con tono: {e}"),
             }
 
-            line!("-- L: ASIO en silencio + captura por loopback WASAPI --");
+            line!("-- L: ASIO en silencio + captura por loopback en TODOS los dispositivos WASAPI --");
             match raw_output_probe(false) {
                 Ok((_stream, _entries, _exits, errors)) => {
                     std::thread::sleep(Duration::from_millis(300));
                     #[cfg(windows)]
                     {
                         let mut emit = |s: &str| line!("{s}");
-                        let samples = wasapi_loopback_probe(&mut emit, 3);
-                        let mut emit2 = |s: &str| line!("{s}");
-                        analyze_samples(&mut emit2, "L-silencio", &samples);
+                        let por_dispositivo = wasapi_loopback_probe(&mut emit, 3);
+                        for (name, samples) in &por_dispositivo {
+                            let mut emit2 = |s: &str| line!("{s}");
+                            analyze_samples(&mut emit2, &format!("L-silencio/{name}"), samples);
+                        }
                     }
                     for e in errors.lock().unwrap().drain(..) {
                         line!("[L] ERROR asio (silencio): {e}");
