@@ -38,6 +38,90 @@ pub fn looks_like_a_real_binary(len: u64) -> bool {
     len >= MIN_PLAUSIBLE_BINARY_BYTES
 }
 
+#[derive(serde::Deserialize)]
+struct Release {
+    tag_name: String,
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Límite más alto que el que trae `ureq` por defecto (~10 MiB): los binarios de Rustbeat pesan
+/// 14-20 MB y se quedarían truncados con el límite de serie.
+const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Comprueba si hay una versión nueva y, si la hay, se sustituye a sí mismo por ella. Nunca
+/// bloquea: la llama `spawn_background_check` desde un hilo aparte. `github_api_base` es
+/// parametrizable para poder apuntar a un host inexistente en los tests, sin tocar la red real.
+fn check_and_self_update(github_api_base: &str) -> Result<(), String> {
+    let url = format!("{github_api_base}/repos/aemon1977/Rustbeat/releases/latest");
+    let body: String = ureq::get(&url)
+        .header("User-Agent", "Rustbeat-Updater")
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let release: Release = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+
+    if !tag_differs(env!("CARGO_PKG_VERSION"), &release.tag_name) {
+        return Ok(());
+    }
+    let Some(asset_name) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH) else {
+        return Ok(());
+    };
+    let Some(asset) = release.assets.iter().find(|a| a.name == asset_name) else {
+        return Ok(());
+    };
+
+    let bytes: Vec<u8> = ureq::get(&asset.browser_download_url)
+        .header("User-Agent", "Rustbeat-Updater")
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .with_config()
+        .limit(MAX_DOWNLOAD_BYTES)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+
+    if !looks_like_a_real_binary(bytes.len() as u64) {
+        return Err("descarga sospechosamente pequeña".to_string());
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!("rustbeat-update-{}", release.tag_name));
+    std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+
+    self_replace::self_replace(&tmp_path).map_err(|e| e.to_string())?;
+    std::fs::remove_file(&tmp_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Hilo de fuego y olvido: se lanza una vez al arrancar, nunca bloquea la ventana principal, y si
+/// falla por lo que sea (sin red, API caída, descarga mala...) se traga el error salvo dejar
+/// constancia en stderr para poder diagnosticarlo después. Un build de desarrollo (dentro de una
+/// carpeta `target`, ver `is_dev_build`) ni siquiera llega a lanzar el hilo.
+pub fn spawn_background_check() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if is_dev_build(&exe) {
+        return;
+    }
+    std::thread::spawn(|| {
+        if let Err(e) = check_and_self_update("https://api.github.com") {
+            eprintln!("Autoactualización: {e}");
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +159,12 @@ mod tests {
         assert!(!looks_like_a_real_binary(0));
         assert!(!looks_like_a_real_binary(1024));
         assert!(looks_like_a_real_binary(14_878_720));
+    }
+
+    #[test]
+    fn check_and_self_update_fails_quietly_without_a_reachable_api() {
+        // Puerto improbable, sin nada escuchando: debe volver Err sin entrar en pánico ni colgarse.
+        let result = check_and_self_update("http://127.0.0.1:1");
+        assert!(result.is_err());
     }
 }

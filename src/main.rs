@@ -2828,6 +2828,7 @@ fn main() -> eframe::Result<()> {
     if std::env::var_os("RUSTBEAT_CHILD").is_none() && std::env::var_os("RUSTBEAT_NO_SUPERVISOR").is_none() {
         supervise();
     }
+    updater::spawn_background_check();
     // El medidor de MangoHud (MANGOHUD=1 global) no debe verse en esta app; antes de crear hilos o la ventana.
     // SAFETY: aún no hay otros hilos.
     unsafe { std::env::set_var("DISABLE_MANGOHUD", "1") };
