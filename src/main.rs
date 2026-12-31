@@ -666,6 +666,52 @@ fn asio_probe(mode: String) {
         // R: flujo real de grabación. Motor + Play, luego se abre la entrada CON la salida ya
         // sonando (el caso que de verdad usa el botón Grabar), y se hacen dos tomas seguidas
         // reutilizando el mismo Recorder (ver el comentario de `Recorder::begin_take`).
+        // M: igual que el botón Grabar de verdad (motor + Play + monitorización en vivo del
+        // mic hacia la salida, no solo abrir la entrada sin más como en el modo "r"): el
+        // usuario describe el ruido mientras "mide la latencia escuchando el sonido", es decir
+        // con la escucha directa activada (monitor_all), que el modo "r" nunca llegó a probar.
+        "m" => {
+            line!("-- M: motor + Play + escucha directa activada + entrada abierta --");
+            let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
+            line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
+            let (feed, reader) = monitor::bridge();
+            audio.send(audio::AudioCommand::SetMonitor(Some(Box::new(reader))));
+            audio.send(audio::AudioCommand::MonitorAll(true));
+            audio.send(audio::AudioCommand::Play);
+            std::thread::sleep(Duration::from_millis(1000));
+
+            let rec = match input::Recorder::start_with_monitor(Some(feed), true) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    line!("[M] ERROR al abrir la entrada: {e}");
+                    line!("=== fin de la prueba (modo={mode}), log en {} ===", log_path.display());
+                    return;
+                }
+            };
+            line!("[M] entrada abierta: {} ({} Hz, {} canales)", rec.device_name, rec.sample_rate, rec.channels);
+
+            for i in 0..8 {
+                std::thread::sleep(Duration::from_millis(500));
+                let (raw_e, raw_x) = raw_driver_counts();
+                line!(
+                    "[M t={}ms] callbacks_salida={} xruns_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={} dropped={} cola_monitor={} perdidas_monitor={}",
+                    (i + 1) * 500,
+                    audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                    audio.telemetry.xruns.load(Ordering::Relaxed),
+                    raw_e,
+                    raw_x,
+                    rec.xruns_now(),
+                    rec.dropped_now(),
+                    audio.telemetry.monitor_queue_frames.load(Ordering::Relaxed),
+                    audio.telemetry.monitor_lost_frames.load(Ordering::Relaxed)
+                );
+            }
+            let (captured, dropped) = rec.end_take();
+            let peak = captured.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            line!("[M] toma: frames={} (canales incl.) dropped={} pico={:.5}", captured.len(), dropped, peak);
+            dump_captured_wav(&mut |s: &str| line!("{s}"), "m_entrada", &captured, rec.channels, rec.sample_rate);
+        }
+
         "r" => {
             line!("-- R: motor + Play, luego entrada abierta con la salida ya sonando --");
             let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
