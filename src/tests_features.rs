@@ -2190,6 +2190,43 @@ fn play_truncated_notes_on_transport_triggers_notes_already_sounding_at_seek() {
     );
 }
 
+#[test]
+fn seeking_mid_note_with_truncated_notes_enabled_does_not_duplicate_the_already_sounding_voice() {
+    let mut p = ProjectState::new_empty();
+    let id = p.add_channel_synth(SynthParams::PRESETS[0]);
+    p.active_pattern_mut().unwrap().length_steps = 32;
+    p.active_pattern_mut().unwrap().channels.get_mut(&id).unwrap().notes = vec![NoteEvent {
+        id: 1,
+        pitch: 60,
+        start_step: 0.0,
+        duration_steps: 16.0,
+        velocity: 0.9,
+        pan: 0.0,
+        slide: false,
+    }];
+    let mut core = AudioCore::new(44100.0, p);
+    core.play_truncated_notes_on_transport = true;
+    // Arranca desde el principio: la nota suena de verdad, con su propia voz viva.
+    core.handle_command(AudioCommand::Play);
+    render(&mut core, 4096);
+    assert_eq!(
+        core.synth_voices.iter().filter(|v| v.note_id == Some(1)).count(),
+        1,
+        "la nota debería estar sonando con una sola voz antes del salto"
+    );
+    // Saltar a mitad de esa misma nota (todavía sonando) no debe sumar una segunda voz solapada:
+    // la vieja debe quedar soltándose (y acabar desapareciendo), no seguir sonando en paralelo con
+    // la nueva. Dejamos pasar el tiempo de soltado (release ~0.14s) pero menos que la duración de
+    // la nueva nota (~0.92s), para pillar el punto en que solo debería quedar una viva.
+    core.handle_command(AudioCommand::SeekStep(8.0));
+    render(&mut core, 35_000);
+    assert_eq!(
+        core.synth_voices.iter().filter(|v| v.note_id == Some(1)).count(),
+        1,
+        "el salto a mitad de nota no debe dejar dos voces solapadas para la misma nota"
+    );
+}
+
 /// Confirma que el reset también llega a un EFECTO (no solo a un instrumento) en un proceso
 /// aparte: con una reverb de verdad, deja que se forme cola y comprueba que el reset la corta.
 #[cfg(unix)]

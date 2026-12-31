@@ -1441,6 +1441,26 @@ impl AudioCore {
                         let end = s + note.duration_steps.max(0.2) as f64;
                         if s < slice_start && end > slice_start && s < pattern.length_steps as f64 {
                             let remaining = (end - slice_start).max(0.05) as f32;
+                            // Si un salto de transporte (seek) cae a mitad de esta misma nota, la
+                            // voz que ya sonaba desde antes del salto sigue viva: soltarla antes de
+                            // disparar la nueva, o sonarían dos voces solapadas para la misma nota.
+                            for v in &mut self.synth_voices {
+                                if v.channel_id == ch.id && v.note_id == Some(note.id) {
+                                    v.trigger_release();
+                                }
+                            }
+                            for v in &mut self.fm_voices {
+                                if v.channel_id == ch.id && v.note_id == Some(note.id) {
+                                    v.trigger_release();
+                                }
+                            }
+                            for v in &mut self.sampler_voices {
+                                if v.channel_id.as_deref() == Some(ch.id.as_str())
+                                    && v.note_id == Some(note.id)
+                                {
+                                    v.trigger_release();
+                                }
+                            }
                             self.trigger_channel_event(ch, note.pitch, note.velocity, note.pan, remaining, Some(note.id));
                         }
                     }
