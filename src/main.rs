@@ -119,7 +119,14 @@ struct FlRustStudioApp {
     midi: input::MidiHub,
     held_midi: HashMap<i32, (f32, f32, String, i32)>,
     /// Por nota MIDI sujeta: paso del cabezal al pulsarla y cambios de bend recibidos (paso, semitonos)
-    held_bend: HashMap<i32, (f32, [Vec<(f32, f32)>; 3])>,
+    /// Clave: tecla física (`n.note`). El tono que suena de verdad (`sounding_note`, el tercer
+    /// campo) puede ser otro — en "Omni Preview" siempre es Do4/60 sea cual sea la tecla física
+    /// pulsada (ver más abajo) — y es con el que llegan etiquetados los bends del motor de audio.
+    /// Límite conocido: con dos teclas de "Omni Preview" sujetas a la vez (dos canales distintos,
+    /// mismo Do4/60), un bend no puede distinguir a cuál de las dos pertenece y se graba en ambas;
+    /// el motor de audio (`AudioCore::apply_member_bend`) tampoco distingue la tecla física ahí, así
+    /// que no hay más información que aprovechar sin rehacer esa ruta.
+    held_bend: HashMap<i32, (f32, [Vec<(f32, f32)>; 3], i32)>,
     recorder: Option<AudioTake>,
     monitor_input: Option<input::Recorder>,
     monitor_feed: Option<monitor::MonitorSend>,
@@ -144,6 +151,9 @@ struct FlRustStudioApp {
     external_sync_last_tick: Option<std::time::Instant>,
     /// Media móvil del intervalo entre ticks de reloj MIDI externo (segundos), para estimar BPM.
     external_sync_interval_ema: Option<f32>,
+    /// Último `external_sync_device` visto, para notar cuando cambia de un dispositivo a otro (no
+    /// solo cuando se apaga del todo) y no arrastrar su estado ni tiques suyos ya en cola.
+    external_sync_source: Option<String>,
     /// Transporte diferido por el desfase de "Sincronización externa" (ver `ExternalSyncAction`).
     external_sync_pending: Vec<(std::time::Instant, ExternalSyncAction)>,
     /// Para el "Estado" de la pestaña MIDI.
@@ -331,6 +341,7 @@ impl FlRustStudioApp {
             live_midi: audio_settings::Settings::load().midi,
             external_sync_last_tick: None,
             external_sync_interval_ema: None,
+            external_sync_source: None,
             external_sync_pending: Vec::new(),
             external_sync_status: "Inactivo".into(),
             master_sync: None,
@@ -620,10 +631,20 @@ impl FlRustStudioApp {
     /// emisor el tempo detectado puede temblar algo más que en FL. Decisión deliberada: mucho
     /// menos código que un PLL completo y de sobra para la mayoría de cajas de ritmos/secuenciadores.
     fn external_midi_sync_events(&mut self, sync_needed: &mut bool) {
-        let Some(source) = self.live_midi.external_sync_device.clone() else {
-            self.external_sync_status = "Inactivo".into();
+        let current = self.live_midi.external_sync_device.clone();
+        if current != self.external_sync_source {
+            // Cambia de un dispositivo a otro (no solo se apaga): lo que ya hubiera en cola es de
+            // la fuente anterior (puertos reconectados aparte, ver `MidiHub::rescan`, pero la cola
+            // de reloj es la misma) y seguir contando con ello mezclaría su media de tempo con la
+            // del dispositivo nuevo, o reproduciría un transporte diferido que ya no viene a cuento.
+            self.external_sync_source = current.clone();
             self.external_sync_last_tick = None;
             self.external_sync_interval_ema = None;
+            self.external_sync_pending.clear();
+            for _ in self.midi.clock.try_iter() {}
+        }
+        let Some(source) = current else {
+            self.external_sync_status = "Inactivo".into();
             return;
         };
         let events: Vec<_> = self.midi.clock.try_iter().collect();
@@ -854,7 +875,7 @@ impl FlRustStudioApp {
                 } else {
                     (self.project.selected_channel_id.clone(), n.note)
                 };
-                self.held_bend.insert(n.note, (now, Default::default()));
+                self.held_bend.insert(n.note, (now, Default::default(), sounding_note));
                 let len = self
                     .project
                     .active_pattern()
@@ -870,7 +891,7 @@ impl FlRustStudioApp {
                     ),
                 );
             } else if let Some((start, velocity, channel, sounding_note)) = self.held_midi.remove(&n.note) {
-                let (origin, mut points) = self.held_bend.remove(&n.note).unwrap_or((now, Default::default()));
+                let (origin, mut points, _) = self.held_bend.remove(&n.note).unwrap_or((now, Default::default(), sounding_note));
                 // El motor de audio etiqueta `pending_expression` con el tono que suena de verdad
                 // (ver `AudioCore::preview_note_on`), no con la tecla física: en "Omni Preview"
                 // son distintos.
@@ -910,8 +931,12 @@ impl FlRustStudioApp {
             }
         }
         for (note, kind, value, step) in bends {
-            if let Some((_, points)) = self.held_bend.get_mut(&note) {
-                points[(kind as usize).min(2)].push((step, value));
+            // `note` es el tono que suena de verdad, no la tecla física (mismo motivo que arriba):
+            // en "Omni Preview" buscar por tecla física nunca encontraba la entrada.
+            for (_, points, sounding_note) in self.held_bend.values_mut() {
+                if *sounding_note == note {
+                    points[(kind as usize).min(2)].push((step, value));
+                }
             }
         }
     }

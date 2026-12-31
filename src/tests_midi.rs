@@ -825,3 +825,94 @@ fn the_built_in_insert_eq_boosts_and_cuts_the_sound_of_its_insert() {
     assert!(energy_with(12.0) > flat * 1.5, "subir los graves sube el nivel");
     assert!(energy_with(-12.0) < flat * 0.7, "bajarlos lo baja");
 }
+
+/// Bug: un bend/presión/slide que llega mientras una nota de "Omni Preview" sigue sonando se
+/// etiqueta con el tono que suena de verdad (Do4/60 siempre, ver `AudioCore::preview_note_on`),
+/// no con la tecla física que la disparó. `record_midi_notes` buscaba antes esa expresión por la
+/// tecla física en `held_bend`, así que en Omni Preview nunca la encontraba y se perdía.
+#[test]
+fn omni_preview_expression_reaches_the_held_note_by_its_sounding_pitch_not_the_physical_key() {
+    // `start_session` abre un dispositivo de audio y puertos MIDI reales: en proceso aparte, como
+    // los tests de plugins (ver `tests_features::run_in_own_process`), para no competir con ellos
+    // ni dejar sonando nada real mientras corre el resto de la batería de pruebas.
+    fn f() {}
+    let full = std::any::type_name_of_val(&f);
+    let name = full.trim_end_matches("::f").split_once("::").unwrap().1;
+    if crate::tests_features::run_in_own_process(name, &[]) {
+        return;
+    }
+    let mut app = crate::FlRustStudioApp::start_session();
+    app.audio.stop(); // nada más debe tocar la telemetría mientras la manipula el test
+    let mut p = ProjectState::new_empty(); // ya trae 4 canales de batería por defecto
+    let third = p.add_channel_synth("3xOsc Sub");
+    let index = p.channels.len() - 1;
+    let key = 60 + index as i32; // tecla que en "Omni Preview" dispara este canal por su índice
+    app.replace_project(p, None);
+    app.live_midi.omni_preview_channel = 2; // canal humano 2 = canal MIDI crudo 1
+    app.recording = true;
+    app.audio.telemetry.is_playing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut sync_needed = false;
+
+    // La tecla de su índice en el canal de Omni Preview dispara `third`, pero siempre suena en
+    // Do4/60 (la tecla solo elige canal, no tono; ver `AudioCore::preview_note_on`).
+    app.midi.push_note_for_test(crate::input::MidiNote { note: key, velocity: 0.8, channel: 1 });
+    app.record_midi_notes(&mut sync_needed);
+
+    // El bend llega etiquetado con el tono que suena de verdad (60), no con la tecla física.
+    app.audio.telemetry.expression.lock().push((60, 0, 0.5, 2.0));
+    app.record_midi_notes(&mut sync_needed);
+
+    app.midi.push_note_for_test(crate::input::MidiNote { note: key, velocity: 0.0, channel: 1 });
+    app.record_midi_notes(&mut sync_needed);
+
+    let pattern = app.project.active_pattern().expect("proyecto nuevo con patrón por defecto");
+    let data = pattern.channels.get(&third).expect("el canal disparado debe tener datos de patrón");
+    assert!(
+        data.bend.values().any(|curve| curve.iter().any(|&(_, v)| v != 0.0)),
+        "el bend etiquetado con el tono que suena debe grabarse en el canal que de verdad sonó"
+    );
+}
+
+/// Bug: cambiar de un dispositivo de sincronización externa a otro (no solo apagarla del todo)
+/// no limpiaba el tempo detectado, el transporte diferido pendiente ni los tiques ya en cola del
+/// dispositivo anterior — `external_midi_sync_events` solo reseteaba ese estado al pasar a
+/// `None`. Mezclar los tiques de un dispositivo con la media de tempo del otro, o reproducir un
+/// transporte que ya no viene a cuento, es el resultado.
+#[test]
+fn switching_the_external_sync_device_clears_stale_state_and_queued_ticks() {
+    // Mismo motivo que en la prueba de Omni Preview de arriba: `start_session` abre audio/MIDI
+    // reales, así que en proceso aparte.
+    fn f() {}
+    let full = std::any::type_name_of_val(&f);
+    let name = full.trim_end_matches("::f").split_once("::").unwrap().1;
+    if crate::tests_features::run_in_own_process(name, &[]) {
+        return;
+    }
+    let mut app = crate::FlRustStudioApp::start_session();
+    app.audio.stop();
+    app.live_midi.external_sync_device = Some("Dispositivo A".into());
+    let mut sync_needed = false;
+    app.external_midi_sync_events(&mut sync_needed); // fija "A" como la fuente vista hasta ahora
+
+    // Estado acumulado mientras sonaba "A": un tempo detectado, un transporte diferido pendiente,
+    // y un tick ya en la cola de reloj que todavía no se ha procesado.
+    app.external_sync_last_tick = Some(std::time::Instant::now());
+    app.external_sync_interval_ema = Some(0.02); // ~125 BPM
+    app.external_sync_pending.push((
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        crate::ExternalSyncAction::Start,
+    ));
+    app.midi.push_clock_for_test(crate::input::ClockEvent::Tick);
+
+    // Cambia a otro dispositivo (no se apaga del todo): nada de lo anterior debe sobrevivir.
+    app.live_midi.external_sync_device = Some("Dispositivo B".into());
+    app.external_midi_sync_events(&mut sync_needed);
+
+    assert!(app.external_sync_last_tick.is_none(), "no debe arrastrar el tempo del dispositivo anterior");
+    assert!(app.external_sync_interval_ema.is_none(), "no debe arrastrar la media de tempo del dispositivo anterior");
+    assert!(app.external_sync_pending.is_empty(), "no debe reproducir luego un transporte que ya no viene a cuento");
+    assert!(
+        app.midi.clock.try_recv().is_err(),
+        "el tick en cola del dispositivo anterior debe descartarse, no atribuirse al nuevo"
+    );
+}

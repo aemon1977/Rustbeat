@@ -150,6 +150,18 @@ impl MidiHub {
         hub
     }
 
+    /// Para probar lo que depende de `events` sin un controlador MIDI real de por medio.
+    #[cfg(test)]
+    pub fn push_note_for_test(&self, note: MidiNote) {
+        let _ = self.events_tx.send(note);
+    }
+
+    /// Para probar lo que depende de `clock` sin un controlador MIDI real de por medio.
+    #[cfg(test)]
+    pub fn push_clock_for_test(&self, event: ClockEvent) {
+        let _ = self.clock_tx.send((std::time::Instant::now(), event));
+    }
+
     /// Conecta las entradas MIDI detectadas, salvo las que `enabled` marca explícitamente como
     /// desactivadas (un puerto que no está en el mapa se trata como activado, para que un
     /// controlador recién enchufado funcione sin tener que ir a activarlo a mano). El puerto
