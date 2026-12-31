@@ -324,13 +324,22 @@ fn raw_asio_probe(line: &mut dyn FnMut(&str)) {
     // índice varias veces por ciclo. Si FL Studio ASIO nunca cambia de índice, esa protección
     // bloquearía todo menos la primera llamada para siempre — exactamente nuestro síntoma.
     // Guardamos los primeros valores vistos para comprobarlo directamente.
-    let indices: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
-    let indices_cb = indices.clone();
+    // PARCHE DIAGNÓSTICO 2: tras el parche de cpal, el usuario oye un ruido tipo "grillo"
+    // constante. Hipótesis: el driver SÍ llama al callback más de una vez por ciclo real de
+    // hardware (justo lo que el guard original de cpal intentaba tolerar), siempre con
+    // buffer_index=0; al quitar la protección, cada llamada "redundante" ahora también
+    // renderiza y escribe audio nuevo sobre el mismo búfer, pisando lo que la llamada anterior
+    // del mismo ciclo acababa de escribir. Para comprobarlo sin ambigüedad: si son llamadas
+    // realmente redundantes dentro del mismo ciclo, su system_time (reloj real del propio
+    // driver/SO) debe quedar prácticamente pegado (un hueco casi 0 ms); si son ciclos nuevos de
+    // verdad, el hueco debe ser aprox. constante (tamaño de búfer / frecuencia de muestreo).
+    let timings: Arc<Mutex<Vec<(i32, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let timings_cb = timings.clone();
     driver.add_callback(move |info| {
         count_cb.fetch_add(1, Ordering::Relaxed);
-        let mut v = indices_cb.lock().unwrap();
-        if v.len() < 12 {
-            v.push(info.buffer_index);
+        let mut v = timings_cb.lock().unwrap();
+        if v.len() < 20 {
+            v.push((info.buffer_index, info.system_time));
         }
     });
     let channels = match driver.channels() {
@@ -357,7 +366,14 @@ fn raw_asio_probe(line: &mut dyn FnMut(&str)) {
             line(&format!("[asio-sys] EVENTO: {e}"));
         }
     }
-    line(&format!("[asio-sys] primeros buffer_index vistos: {:?}", indices.lock().unwrap()));
+    let captured = timings.lock().unwrap();
+    line(&format!("[asio-sys] primeros buffer_index vistos: {:?}", captured.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
+    let mut deltas_ms = Vec::new();
+    for w in captured.windows(2) {
+        let delta_ns = w[1].1.saturating_sub(w[0].1);
+        deltas_ms.push(format!("{:.2}", delta_ns as f64 / 1_000_000.0));
+    }
+    line(&format!("[asio-sys] huecos entre callbacks (ms): {:?}", deltas_ms));
 }
 
 /// Lee los contadores crudos del callback real del driver (ver `RAW_CALLBACK_ENTRIES`/`_EXITS` en
