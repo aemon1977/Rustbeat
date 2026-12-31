@@ -1512,6 +1512,7 @@ use egui::{Key, Modifiers};
             sample_rate: 44100,
             stems: false,
             multichannel: false, only: 0,
+            resampling_quality: audio_settings::Settings::load().resampling_quality,
         });
     }
 
@@ -1536,9 +1537,10 @@ use egui::{Key, Modifiers};
             let id = egui::Id::new("freeze_request");
             if let Some(idx) = ctx.data_mut(|d| d.remove_temp::<usize>(id)) {
                 let snapshot = self.project.clone();
+                let resampling_quality = audio_settings::Settings::load().resampling_quality;
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(edit::freeze_render(&snapshot, idx));
+                    let _ = tx.send(edit::freeze_render(&snapshot, idx, resampling_quality));
                 });
                 self.freeze_job = Some(rx);
                 self.hint = "Congelando pista… (puedes seguir trabajando)".into();

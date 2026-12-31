@@ -2859,6 +2859,7 @@ pub fn render_project_to_wav(
         sample_rate: 44100,
         stems: false,
         multichannel: false, only: 0,
+        resampling_quality: crate::audio_settings::ResamplingQuality::default(),
     };
     crate::export::export(project, path, options).map(|_| ())
 }

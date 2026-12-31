@@ -1180,6 +1180,32 @@ fn song_with_send() -> ProjectState {
 }
 
 #[test]
+fn exporting_uses_the_configured_resampling_quality_not_always_the_default() {
+    use crate::audio_settings::ResamplingQuality;
+    let mut p = ProjectState::new_empty();
+    let id = p.add_channel_sampler("s".into(), Arc::new(tone(1.0, 220.0)));
+    p.active_pattern_mut().unwrap().length_steps = 4;
+    // +7 semitonos: velocidad de lectura ≈1.498, no entera, para que la fase caiga entre muestras
+    // y de verdad se note la diferencia entre interpolar lineal o cúbico (con una relación entera
+    // la fase siempre cae justo en una muestra y ambas leen exactamente lo mismo).
+    p.active_pattern_mut().unwrap().channels.get_mut(&id).unwrap().notes = vec![NoteEvent {
+        id: 1,
+        pitch: 67,
+        start_step: 0.0,
+        duration_steps: 4.0,
+        velocity: 0.6,
+        pan: 0.0,
+        slide: false,
+    }];
+    let linear = crate::export::render(&p, LoopMode::Pattern, 44100, false, ResamplingQuality::Linear).master.0;
+    let cubic = crate::export::render(&p, LoopMode::Pattern, 44100, false, ResamplingQuality::Cubic).master.0;
+    assert_ne!(
+        linear, cubic,
+        "exportar con Cúbica debería sonar distinto de exportar con Lineal (si no, el ajuste no está llegando al motor)"
+    );
+}
+
+#[test]
 fn every_export_format_reloads_with_the_right_length() {
     use crate::export::*;
     let p = clip_project();
@@ -1195,6 +1221,7 @@ fn every_export_format_reloads_with_the_right_length() {
                     sample_rate: rate,
                     stems: false,
                 multichannel: false, only: 0,
+                    resampling_quality: Default::default(),
                 },
             )
             .unwrap();
@@ -1231,7 +1258,7 @@ fn wav_24_bits_keeps_the_detail() {
 
 #[test]
 fn stems_include_sends_and_skip_silent_tracks() {
-    let rendered = crate::export::render(&song_with_send(), LoopMode::Song, 44100, true);
+    let rendered = crate::export::render(&song_with_send(), LoopMode::Song, 44100, true, Default::default());
     let tracks: Vec<usize> = rendered.stems.iter().map(|s| s.0).collect();
     assert_eq!(tracks, vec![1, 2]);
     assert!(
@@ -1316,7 +1343,7 @@ fn tempo_ramp_changes_song_length_but_not_audio_pitch() {
         (p.bpm_at(500.0).unwrap() - 60.0).abs() < 0.1,
         "se mantiene el último valor"
     );
-    let rendered = crate::export::render(&p, LoopMode::Song, 44100, false);
+    let rendered = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default());
     // integral de 15/bpm sobre 64 pasos = 16·ln 2 = 11,09 s, más la cola
     let seconds = rendered.master.0.len() as f32 / 44100.0;
     assert!(
@@ -1742,7 +1769,7 @@ fn real_flp() {
             .collect::<Vec<_>>()
     );
     assert!(!p.channels.is_empty() && !p.patterns.is_empty());
-    let audio = crate::export::render(&p, LoopMode::Song, 22050, false);
+    let audio = crate::export::render(&p, LoopMode::Song, 22050, false, Default::default());
     println!(
         "canción: {:.1} s, nivel {:.3}",
         audio.master.0.len() as f32 / 22050.0,
@@ -1779,11 +1806,11 @@ fn clap_plugin_processes_and_exports() {
     let mut p = clip_project();
     p.playlist_clips[0].length_steps = 4.0;
     // la canción dura 8 s; el clip de audio solo el primer medio segundo
-    let dry = crate::export::render(&p, LoopMode::Song, 44100, false)
+    let dry = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default())
         .master
         .0;
     p.mixer_tracks[1].effects.push(fx);
-    let wet = crate::export::render(&p, LoopMode::Song, 44100, false)
+    let wet = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default())
         .master
         .0;
     let tail = 30000..44100;
@@ -1806,7 +1833,7 @@ fn clap_plugin_processes_and_exports() {
     {
         param.value = param.min;
     }
-    let muted = crate::export::render(&p, LoopMode::Song, 44100, false)
+    let muted = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default())
         .master
         .0;
     assert!(
@@ -1830,7 +1857,7 @@ fn a_missing_plugin_lets_the_audio_through() {
         state: None,
     });
     p.mixer_tracks[1].effects.push(fx);
-    let out = crate::export::render(&p, LoopMode::Song, 44100, false);
+    let out = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default());
     assert!(energy(&out.master.0[..44100]) > 0.05);
 }
 
@@ -1874,6 +1901,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
                 sample_rate: 44100,
                 stems: false,
                 multichannel: false, only: 0,
+                resampling_quality: Default::default(),
             },
         )
         .unwrap();
@@ -1897,6 +1925,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
             sample_rate: 48000,
             stems: true,
                 multichannel: false, only: 0,
+            resampling_quality: Default::default(),
         },
     )
     .unwrap();
@@ -1916,7 +1945,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
     let files = export(
         &p,
         &out,
-        Options { mode: LoopMode::Song, format: Format::Wav24, sample_rate: 48000, stems: true, multichannel: true, only: 0 },
+        Options { mode: LoopMode::Song, format: Format::Wav24, sample_rate: 48000, stems: true, multichannel: true, only: 0, resampling_quality: Default::default() },
     )
     .unwrap();
     assert_eq!(files, 3);
@@ -2013,7 +2042,7 @@ fn clap_instrument_plays_releases_and_exports() {
             pan: 0.0,
             slide: false,
         }];
-        let out = crate::export::render(&p, LoopMode::Pattern, 44100, false)
+        let out = crate::export::render(&p, LoopMode::Pattern, 44100, false, Default::default())
             .master
             .0;
         assert!(
@@ -2291,7 +2320,7 @@ fn a_missing_instrument_plugin_is_silent_but_safe() {
         pan: 0.0,
         slide: false,
     }];
-    let out = crate::export::render(&p, LoopMode::Pattern, 44100, false)
+    let out = crate::export::render(&p, LoopMode::Pattern, 44100, false, Default::default())
         .master
         .0;
     assert!(energy(&out) < 1e-6);
@@ -2544,11 +2573,11 @@ fn vst3_effect_processes_exports_and_keeps_params() {
     assert!(count >= 10);
     let mut p = clip_project();
     p.playlist_clips[0].length_steps = 4.0;
-    let dry = crate::export::render(&p, LoopMode::Song, 44100, false)
+    let dry = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default())
         .master
         .0;
     p.mixer_tracks[1].effects.push(fx);
-    let wet = crate::export::render(&p, LoopMode::Song, 44100, false)
+    let wet = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default())
         .master
         .0;
     let tail = 30000..44100;
@@ -2570,7 +2599,7 @@ fn vst3_effect_processes_exports_and_keeps_params() {
     {
         param.value = 0.0;
     }
-    let muted = crate::export::render(&p, LoopMode::Song, 44100, false)
+    let muted = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default())
         .master
         .0;
     assert!(
@@ -2760,11 +2789,11 @@ fn vst3_parallel_dry_export_is_compensated_and_has_no_leading_delay() {
     let info = found.iter().find(|p| p.name.contains("Room")).unwrap();
     let mut p = clip_project();
     p.add_audio_clip("t", 0.0, 2);
-    let expected = crate::export::render(&p, LoopMode::Song, 44100, true);
+    let expected = crate::export::render(&p, LoopMode::Song, 44100, true, Default::default());
     let mut fx = crate::clap_host::new_effect(995, info, 44100.0).unwrap();
     fx.mix = 0.0;
     p.mixer_tracks[1].effects.push(fx);
-    let actual = crate::export::render(&p, LoopMode::Song, 44100, true);
+    let actual = crate::export::render(&p, LoopMode::Song, 44100, true, Default::default());
     assert_eq!(actual.master.0.len(), expected.master.0.len());
     let error = actual
         .master
@@ -2847,7 +2876,7 @@ fn vst3_instruments_play_release_restore_export_and_open_editors() {
             pan: 0.0,
             slide: false,
         }];
-        let exported = crate::export::render(&p, LoopMode::Pattern, 44100, false);
+        let exported = crate::export::render(&p, LoopMode::Pattern, 44100, false, Default::default());
         assert!(
             energy(&exported.master.0[..22050]) > 0.001,
             "{name} no se exporta"
@@ -2876,6 +2905,7 @@ fn export_refuses_to_write_a_mix_when_a_required_plugin_is_missing() {
             sample_rate: 8000,
             stems: false,
                 multichannel: false, only: 0,
+            resampling_quality: Default::default(),
         },
     );
     assert!(result.unwrap_err().contains("Instrumento ausente"));
@@ -3705,12 +3735,12 @@ fn isolated_export_matches_in_process_and_reports_a_dead_plugin() {
     let mut p = clip_project();
     p.playlist_clips[0].length_steps = 4.0;
     p.mixer_tracks[1].effects.push(fx);
-    let local = crate::export::render(&p, LoopMode::Song, 44100, true);
+    let local = crate::export::render(&p, LoopMode::Song, 44100, true, Default::default());
     assert!(local.plugin_errors.is_empty());
 
     // SAFETY: el test se ejecuta solo (scripts/test-plugins.sh) y nadie más lee el entorno a la vez
     unsafe { std::env::set_var("RUSTBEAT_ISOLATE", "1") };
-    let remote = crate::export::render(&p, LoopMode::Song, 44100, true);
+    let remote = crate::export::render(&p, LoopMode::Song, 44100, true, Default::default());
     assert!(remote.plugin_errors.is_empty(), "{:?}", remote.plugin_errors);
     assert_eq!(local.master.0.len(), remote.master.0.len());
     let worst = local.master.0.iter().zip(&remote.master.0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -3732,7 +3762,7 @@ fn isolated_export_matches_in_process_and_reports_a_dead_plugin() {
         }
         false
     });
-    let broken = crate::export::render(&p, LoopMode::Song, 44100, false);
+    let broken = crate::export::render(&p, LoopMode::Song, 44100, false, Default::default());
     assert!(killer.join().unwrap(), "no se encontró el proceso del plugin para matarlo");
     assert!(
         broken.plugin_errors.iter().any(|e| e.contains("dejó de responder")),
@@ -3754,7 +3784,7 @@ fn isolated_export_matches_in_process_and_reports_a_dead_plugin() {
             }
         }
     });
-    let frozen = crate::edit::freeze_render(&p, 1);
+    let frozen = crate::edit::freeze_render(&p, 1, Default::default());
     kill_again.join().unwrap();
     assert!(frozen.is_err(), "congelar con el plugin muerto debe fallar");
     unsafe { std::env::remove_var("RUSTBEAT_ISOLATE") };
@@ -4140,7 +4170,7 @@ fn export_can_take_only_the_chosen_inserts() {
         let files = crate::export::export(
             &p,
             &out,
-            crate::export::Options { mode: LoopMode::Pattern, format: crate::export::Format::Wav16, sample_rate: 44100, stems: true, multichannel: false, only },
+            crate::export::Options { mode: LoopMode::Pattern, format: crate::export::Format::Wav16, sample_rate: 44100, stems: true, multichannel: false, only, resampling_quality: Default::default() },
         )
         .unwrap();
         let level = energy(&load_audio(&out).unwrap().left);

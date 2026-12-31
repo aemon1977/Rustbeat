@@ -343,9 +343,19 @@ pub fn freeze_check(project: &crate::model::ProjectState, idx: usize) -> Result<
 
 /// Renderiza la canción y se queda con la salida del inserto (con sus efectos, retardo y fader).
 /// Es la parte lenta: se puede llamar desde otro hilo con una copia del proyecto.
-pub fn freeze_render(project: &crate::model::ProjectState, idx: usize) -> Result<Frozen, String> {
+pub fn freeze_render(
+    project: &crate::model::ProjectState,
+    idx: usize,
+    resampling_quality: crate::audio_settings::ResamplingQuality,
+) -> Result<Frozen, String> {
     freeze_check(project, idx)?;
-    let rendered = crate::export::render(project, crate::model::LoopMode::Song, 44100, true);
+    let rendered = crate::export::render(
+        project,
+        crate::model::LoopMode::Song,
+        44100,
+        true,
+        resampling_quality,
+    );
     if !rendered.plugin_errors.is_empty() {
         return Err(format!("No se puede congelar: {}", rendered.plugin_errors.join("; ")));
     }
@@ -380,7 +390,7 @@ pub fn freeze_apply(project: &mut crate::model::ProjectState, frozen: Frozen) ->
 /// Congela un inserto de una vez (comprobar, renderizar y aplicar)
 #[cfg(test)]
 pub fn freeze_track(project: &mut crate::model::ProjectState, idx: usize) -> Result<(), String> {
-    let frozen = freeze_render(project, idx)?;
+    let frozen = freeze_render(project, idx, Default::default())?;
     freeze_apply(project, frozen)
 }
 
@@ -416,14 +426,14 @@ mod freeze_tests {
             .find(|&i| p.channels.iter().any(|c| c.mixer_track == i))
             .expect("algún inserto con canal");
         // el render sin congelar, para comparar
-        let before = crate::export::render(&p, crate::model::LoopMode::Song, 44100, false).master;
+        let before = crate::export::render(&p, crate::model::LoopMode::Song, 44100, false, Default::default()).master;
         let clips = p.playlist_clips.len();
         freeze_track(&mut p, idx).expect("congelar");
         assert_eq!(p.playlist_clips.len(), clips + 1);
         assert!(p.mixer_tracks[idx].muted && p.mixer_tracks[idx].frozen.is_some());
         assert!(freeze_track(&mut p, idx).is_err(), "no se congela dos veces");
         // la mezcla sigue siendo prácticamente la misma (el clip sustituye al inserto)
-        let after = crate::export::render(&p, crate::model::LoopMode::Song, 44100, false).master;
+        let after = crate::export::render(&p, crate::model::LoopMode::Song, 44100, false, Default::default()).master;
         let energy = |v: &Vec<f32>| v.iter().map(|s| s * s).sum::<f32>();
         let (a, b) = (energy(&before.0), energy(&after.0));
         assert!(a > 0.0 && (a - b).abs() / a < 0.25, "energía {a} -> {b}");
@@ -439,7 +449,7 @@ mod track_delay_tests {
     use crate::model::{LoopMode, ProjectState};
 
     fn first_sound(project: &ProjectState) -> usize {
-        let m = crate::export::render(project, LoopMode::Song, 44100, false).master;
+        let m = crate::export::render(project, LoopMode::Song, 44100, false, Default::default()).master;
         m.0.iter().position(|s| s.abs() > 1e-4).expect("suena algo")
     }
 
@@ -465,7 +475,7 @@ mod negative_delay_tests {
 
     /// Primera muestra audible de la salida de cada inserto (por número de inserto)
     fn onsets(project: &ProjectState) -> std::collections::HashMap<usize, usize> {
-        crate::export::render(project, LoopMode::Song, 44100, true)
+        crate::export::render(project, LoopMode::Song, 44100, true, Default::default())
             .stems
             .into_iter()
             .filter_map(|(i, (l, _))| l.iter().position(|s| s.abs() > 1e-4).map(|p| (i, p)))

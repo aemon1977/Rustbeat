@@ -54,6 +54,10 @@ pub struct Options {
     pub multichannel: bool,
     /// Inserciones a exportar: el bit n es la inserción n (0 = todas). Suenan como con «solo» en el mezclador.
     pub only: u128,
+    /// Calidad de interpolación al transponer una muestra (ver `AudioSettings::resampling_quality`):
+    /// el ajuste del usuario es un ajuste del motor en vivo, no del proyecto, así que hay que
+    /// pasárselo a mano o la exportación siempre usaría la calidad por defecto (Lineal).
+    pub resampling_quality: crate::audio_settings::ResamplingQuality,
 }
 
 pub type Stereo = (Vec<f32>, Vec<f32>);
@@ -71,7 +75,13 @@ const CHUNK: usize = 64;
 const MAX_SECONDS: usize = 3600;
 
 /// Reproduce sin bucle hasta que el cabezal llega al final y deja sonar las colas.
-pub fn render(project: &ProjectState, mode: LoopMode, sample_rate: u32, stems: bool) -> Rendered {
+pub fn render(
+    project: &ProjectState,
+    mode: LoopMode,
+    sample_rate: u32,
+    stems: bool,
+    resampling_quality: crate::audio_settings::ResamplingQuality,
+) -> Rendered {
     let mut offline = project.clone();
     offline.loop_mode = mode;
     offline.metronome_enabled = false;
@@ -85,6 +95,7 @@ pub fn render(project: &ProjectState, mode: LoopMode, sample_rate: u32, stems: b
 
     let sr = sample_rate as f32;
     let mut core = AudioCore::new(sr, offline);
+    core.resampling_quality = resampling_quality;
     core.playing = true;
     core.just_started = true;
     core.no_loop = true;
@@ -244,7 +255,13 @@ pub fn export(project: &ProjectState, path: &Path, options: Options) -> Result<u
             track.solo = options.only >> i & 1 == 1;
         }
     }
-    let rendered = render(&chosen, options.mode, options.sample_rate, options.stems);
+    let rendered = render(
+        &chosen,
+        options.mode,
+        options.sample_rate,
+        options.stems,
+        options.resampling_quality,
+    );
     if !rendered.plugin_errors.is_empty() {
         return Err(format!(
             "No se puede exportar con plugins que faltan o no se pudieron cargar:\n{}",
