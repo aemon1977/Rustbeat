@@ -346,7 +346,7 @@ fn wasapi_loopback_probe(line: &mut dyn FnMut(&str), seconds: u64) -> Vec<f32> {
     let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     let samples_cb = samples.clone();
     let stream = match device.build_input_stream(
-        &config.into(),
+        config.into(),
         move |data: &[f32], _| {
             samples_cb.lock().unwrap().extend_from_slice(data);
         },
