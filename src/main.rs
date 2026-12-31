@@ -2828,7 +2828,6 @@ fn main() -> eframe::Result<()> {
     if std::env::var_os("RUSTBEAT_CHILD").is_none() && std::env::var_os("RUSTBEAT_NO_SUPERVISOR").is_none() {
         supervise();
     }
-    updater::spawn_background_check();
     // El medidor de MangoHud (MANGOHUD=1 global) no debe verse en esta app; antes de crear hilos o la ventana.
     // SAFETY: aún no hay otros hilos.
     unsafe { std::env::set_var("DISABLE_MANGOHUD", "1") };
@@ -2842,6 +2841,9 @@ fn main() -> eframe::Result<()> {
             std::env::set_var("WINIT_UNIX_BACKEND", "x11");
         }
     }
+    // Después de los `set_var`/`remove_var` de arriba (ambos documentan "aún no hay otros hilos":
+    // el hilo de la comprobación en segundo plano no debe arrancar antes de que eso sea cierto).
+    updater::spawn_background_check();
     files::migrate_old_config();
     xerr::install();
     let icon_image = image::load_from_memory(include_bytes!("../assets/rustbeat.png"))
@@ -2862,11 +2864,15 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Rustbeat",
         options,
         Box::new(|cc| Ok(Box::new(FlRustStudioApp::new(cc)))),
-    )
+    );
+    // Solo aquí, con la ventana ya cerrada y a punto de salir el proceso, es seguro sustituir el
+    // ejecutable: ver `updater::apply_pending_update` sobre por qué nunca se hace a mitad de sesión.
+    updater::apply_pending_update();
+    result
 }
 
 #[cfg(test)]

@@ -22,11 +22,26 @@ pub fn is_dev_build(exe_path: &std::path::Path) -> bool {
     exe_path.to_string_lossy().split(['/', '\\']).any(|part| part == "target")
 }
 
-/// La versión publicada (`tag_name` de GitHub, con o sin «v» por delante) es distinta de la
-/// compilada. No es una comparación de "más reciente que": basta con que no coincidan, porque
-/// las propias releases del proyecto siempre van hacia delante.
-pub fn tag_differs(current_version: &str, tag_name: &str) -> bool {
-    tag_name.trim_start_matches(['v', 'V']) != current_version
+/// Interpreta "major.minor.patch" (ignorando una «v»/«V» inicial y cualquier sufijo de
+/// pre-release). `None` si no tiene esa forma.
+fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+    let s = s.trim_start_matches(['v', 'V']);
+    let mut parts = s.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// La versión publicada (`tag_name` de GitHub) es estrictamente más reciente que la compilada.
+/// Si cualquiera de las dos no se puede interpretar como "major.minor.patch", no se considera
+/// más reciente: mejor quedarse en la versión actual que arriesgarse a una descarga en bucle, o
+/// a un downgrade, por una comparación que no entiende el formato.
+pub fn tag_is_newer(current_version: &str, tag_name: &str) -> bool {
+    match (parse_version(current_version), parse_version(tag_name)) {
+        (Some(current), Some(tag)) => tag > current,
+        _ => false,
+    }
 }
 
 /// Por debajo de esto, una descarga no puede ser un binario real de Rustbeat (pesan 14-20 MB):
@@ -36,6 +51,28 @@ pub const MIN_PLAUSIBLE_BINARY_BYTES: u64 = 1_000_000;
 
 pub fn looks_like_a_real_binary(len: u64) -> bool {
     len >= MIN_PLAUSIBLE_BINARY_BYTES
+}
+
+/// Ruta del ejecutable que hay que sustituir. Dentro de un AppImage, `APPIMAGE` (puesta por su
+/// runtime) apunta al archivo `.AppImage` exterior, en una carpeta normal de verdad: hay que
+/// sustituir ESE archivo, nunca el binario interior, que vive de solo lectura dentro del squashfs
+/// montado (`current_exe()` resolvería ahí dentro, y cualquier intento de escribir falla). Fuera
+/// de un AppImage no hay `APPIMAGE`, y el ejecutable a sustituir es el propio proceso en marcha.
+pub fn target_path(appimage_env: Option<&str>, current_exe: &std::path::Path) -> std::path::PathBuf {
+    match appimage_env {
+        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => current_exe.to_path_buf(),
+    }
+}
+
+/// Ruta del archivo temporal donde se descarga la actualización antes de aplicarla: al lado del
+/// archivo que se va a sustituir (mismo sistema de archivos, para que sustituirlo al final sea un
+/// `rename` atómico, sin copia entre discos) y con el pid del proceso que la descarga en el
+/// nombre, para que dos instancias corriendo a la vez no se pisen la descarga la una a la otra.
+pub fn staging_path_for(target: &std::path::Path, pid: u32) -> std::path::PathBuf {
+    let dir = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("rustbeat");
+    dir.join(format!(".{file_name}.update-{pid}"))
 }
 
 #[derive(serde::Deserialize)]
@@ -70,10 +107,28 @@ fn https_agent() -> ureq::Agent {
         .new_agent()
 }
 
-/// Comprueba si hay una versión nueva y, si la hay, se sustituye a sí mismo por ella. Nunca
-/// bloquea: la llama `spawn_background_check` desde un hilo aparte. `github_api_base` es
-/// parametrizable para poder apuntar a un host inexistente en los tests, sin tocar la red real.
-fn check_and_self_update(github_api_base: &str) -> Result<(), String> {
+/// Actualización descargada y lista para aplicar, a la espera de un momento seguro para hacerlo
+/// (ver `apply_pending_update`).
+struct StagedUpdate {
+    staging_path: std::path::PathBuf,
+    target_path: std::path::PathBuf,
+    is_appimage: bool,
+}
+
+static STAGED_UPDATE: std::sync::Mutex<Option<StagedUpdate>> = std::sync::Mutex::new(None);
+
+/// Comprueba si hay una versión nueva y, si la hay, la descarga y la deja preparada junto al
+/// ejecutable que habrá que sustituir — pero sin sustituir nada todavía, eso lo hace
+/// `apply_pending_update` en un momento seguro. Nunca bloquea: la llama `spawn_background_check`
+/// desde un hilo aparte. `github_api_base`, `appimage_env`, `current_exe` y `pid` son parámetros
+/// en vez de leerse directamente del entorno/proceso, para poder probar esta lógica sin tocar la
+/// red real ni el proceso real.
+fn check_and_stage_update(
+    github_api_base: &str,
+    appimage_env: Option<&str>,
+    current_exe: &std::path::Path,
+    pid: u32,
+) -> Result<Option<std::path::PathBuf>, String> {
     let agent = https_agent();
     let url = format!("{github_api_base}/repos/aemon1977/Rustbeat/releases/latest");
     let body: String = agent
@@ -86,14 +141,14 @@ fn check_and_self_update(github_api_base: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let release: Release = serde_json::from_str(&body).map_err(|e| e.to_string())?;
 
-    if !tag_differs(env!("CARGO_PKG_VERSION"), &release.tag_name) {
-        return Ok(());
+    if !tag_is_newer(env!("CARGO_PKG_VERSION"), &release.tag_name) {
+        return Ok(None);
     }
     let Some(asset_name) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(asset) = release.assets.iter().find(|a| a.name == asset_name) else {
-        return Ok(());
+        return Ok(None);
     };
 
     let bytes: Vec<u8> = agent
@@ -111,34 +166,73 @@ fn check_and_self_update(github_api_base: &str) -> Result<(), String> {
         return Err("descarga sospechosamente pequeña".to_string());
     }
 
-    let tmp_path = std::env::temp_dir().join(format!("rustbeat-update-{}", release.tag_name));
-    std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
+    let target = target_path(appimage_env, current_exe);
+    let staging_path = staging_path_for(&target, pid);
+    std::fs::write(&staging_path, &bytes).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+        std::fs::set_permissions(&staging_path, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
     }
 
-    self_replace::self_replace(&tmp_path).map_err(|e| e.to_string())?;
-    std::fs::remove_file(&tmp_path).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(Some(staging_path))
 }
 
 /// Hilo de fuego y olvido: se lanza una vez al arrancar, nunca bloquea la ventana principal, y si
 /// falla por lo que sea (sin red, API caída, descarga mala...) se traga el error salvo dejar
 /// constancia en stderr para poder diagnosticarlo después. Un build de desarrollo (dentro de una
-/// carpeta `target`, ver `is_dev_build`) ni siquiera llega a lanzar el hilo.
+/// carpeta `target`, ver `is_dev_build`) ni siquiera llega a lanzar el hilo. Solo deja la
+/// actualización descargada y preparada (ver `StagedUpdate`); aplicarla es cosa de
+/// `apply_pending_update`.
 pub fn spawn_background_check() {
     let Ok(exe) = std::env::current_exe() else { return };
     if is_dev_build(&exe) {
         return;
     }
-    std::thread::spawn(|| {
-        if let Err(e) = check_and_self_update("https://api.github.com") {
-            eprintln!("Autoactualización: {e}");
+    std::thread::spawn(move || {
+        let appimage_env = std::env::var("APPIMAGE").ok();
+        let pid = std::process::id();
+        match check_and_stage_update("https://api.github.com", appimage_env.as_deref(), &exe, pid) {
+            Ok(Some(staging_path)) => {
+                let staged = StagedUpdate {
+                    staging_path,
+                    target_path: target_path(appimage_env.as_deref(), &exe),
+                    is_appimage: appimage_env.is_some(),
+                };
+                *STAGED_UPDATE.lock().unwrap() = Some(staged);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("Autoactualización: {e}"),
         }
     });
+}
+
+/// Si `spawn_background_check` dejó una actualización descargada, la aplica ahora. Debe llamarse
+/// justo antes de que el proceso termine (al volver de `eframe::run_native`, con la ventana ya
+/// cerrada), nunca a mitad de sesión: así el ejecutable que resuelve `current_exe()` (el supervisor
+/// de caídas al relanzar tras un cierre inesperado, el host remoto de plugins al lanzarse) no
+/// cambia mientras la sesión sigue en marcha. Dentro de un AppImage, el archivo exterior se
+/// sustituye con un simple `rename` (nada lo tiene abierto como ejecutable en marcha, el binario
+/// que corre de verdad es el de dentro del squashfs montado, de solo lectura); fuera de uno, hace
+/// falta `self_replace` para sustituir el propio ejecutable en marcha.
+pub fn apply_pending_update() {
+    let Some(staged) = STAGED_UPDATE.lock().unwrap().take() else {
+        return;
+    };
+    let result = if staged.is_appimage {
+        std::fs::rename(&staged.staging_path, &staged.target_path).map_err(|e| e.to_string())
+    } else {
+        self_replace::self_replace(&staged.staging_path).map_err(|e| e.to_string())
+    };
+    if let Err(e) = result {
+        eprintln!("Autoactualización: no se pudo aplicar: {e}");
+        let _ = std::fs::remove_file(&staged.staging_path);
+        return;
+    }
+    if !staged.is_appimage {
+        let _ = std::fs::remove_file(&staged.staging_path);
+    }
 }
 
 #[cfg(test)]
@@ -167,10 +261,48 @@ mod tests {
     }
 
     #[test]
-    fn tag_differs_ignores_the_v_prefix() {
-        assert!(!tag_differs("0.2.1", "v0.2.1"));
-        assert!(!tag_differs("0.2.1", "0.2.1"));
-        assert!(tag_differs("0.2.1", "v0.2.2"));
+    fn tag_is_newer_ignores_the_v_prefix_but_requires_a_higher_version() {
+        assert!(!tag_is_newer("0.2.1", "v0.2.1"));
+        assert!(!tag_is_newer("0.2.1", "0.2.1"));
+        assert!(tag_is_newer("0.2.1", "v0.2.2"));
+    }
+
+    #[test]
+    fn tag_is_newer_rejects_a_downgrade() {
+        // Una build 0.2.3 copiada fuera de `target/` antes de que exista su release no debe
+        // dejarse sustituir por la 0.2.2 ya publicada, ni entrar en un bucle de descarga si el
+        // asset de una release ya instalada se resube sin cambiar de versión.
+        assert!(!tag_is_newer("0.2.3", "v0.2.2"));
+        assert!(!tag_is_newer("0.2.2", "v0.2.2"));
+    }
+
+    #[test]
+    fn tag_is_newer_is_false_when_either_side_fails_to_parse() {
+        assert!(!tag_is_newer("0.2.1", "latest"));
+        assert!(!tag_is_newer("dev", "v0.2.2"));
+    }
+
+    #[test]
+    fn target_path_prefers_the_appimage_env_over_current_exe() {
+        let current_exe = std::path::Path::new("/tmp/.mount_abc123/usr/bin/rustbeat");
+        assert_eq!(
+            target_path(Some("/home/user/Rustbeat-x86_64.AppImage"), current_exe),
+            std::path::PathBuf::from("/home/user/Rustbeat-x86_64.AppImage")
+        );
+    }
+
+    #[test]
+    fn target_path_falls_back_to_current_exe_without_appimage_env() {
+        let current_exe = std::path::Path::new("/opt/rustbeat/rustbeat");
+        assert_eq!(target_path(None, current_exe), current_exe.to_path_buf());
+    }
+
+    #[test]
+    fn staging_path_for_lives_next_to_the_target_with_the_pid_in_the_name() {
+        let target = std::path::Path::new("/home/user/Rustbeat-x86_64.AppImage");
+        let staging = staging_path_for(target, 4242);
+        assert_eq!(staging.parent(), Some(std::path::Path::new("/home/user")));
+        assert_eq!(staging.file_name().unwrap().to_str().unwrap(), ".Rustbeat-x86_64.AppImage.update-4242");
     }
 
     #[test]
@@ -193,9 +325,47 @@ mod tests {
     }
 
     #[test]
-    fn check_and_self_update_fails_quietly_without_a_reachable_api() {
+    fn check_and_stage_update_fails_quietly_without_a_reachable_api() {
         // Puerto improbable, sin nada escuchando: debe volver Err sin entrar en pánico ni colgarse.
-        let result = check_and_self_update("http://127.0.0.1:1");
+        let current_exe = std::path::Path::new("/opt/rustbeat/rustbeat");
+        let result = check_and_stage_update("http://127.0.0.1:1", None, current_exe, 1);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn apply_pending_update_does_nothing_without_anything_staged() {
+        // Sin llamada previa a `check_and_stage_update` que deje algo listo, no debe intentar
+        // sustituir ni tocar ningún archivo.
+        apply_pending_update();
+    }
+
+    #[test]
+    fn apply_pending_update_replaces_the_appimage_file_with_a_plain_rename() {
+        // El binario interior de un AppImage vive de solo lectura dentro del squashfs montado:
+        // `self_replace` no puede escribir ahí (es justo el bug que esto arregla). Para el caso
+        // AppImage, sustituir el archivo exterior con un `rename` normal nunca toca ese montaje.
+        let dir = std::env::temp_dir().join(format!(
+            "rustbeat-test-appimage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Rustbeat-x86_64.AppImage");
+        std::fs::write(&target, b"version vieja").unwrap();
+        let staging = staging_path_for(&target, std::process::id());
+        std::fs::write(&staging, b"version nueva").unwrap();
+
+        *STAGED_UPDATE.lock().unwrap() = Some(StagedUpdate {
+            staging_path: staging.clone(),
+            target_path: target.clone(),
+            is_appimage: true,
+        });
+        apply_pending_update();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"version nueva");
+        assert!(!staging.exists(), "el archivo temporal debe quedar renombrado, no duplicado");
+        assert!(STAGED_UPDATE.lock().unwrap().is_none(), "no debe quedar nada pendiente tras aplicarla");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

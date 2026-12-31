@@ -30,6 +30,14 @@ libc = "0.2"
 vst3-host = { version = "=0.11.1", default-features = false }
 ureq = { version = "3.6.1", default-features = false, features = ["native-tls", "gzip"] }
 self-replace = "1.5.1"
+# Dependencia directa solo para activar su feature "vendored" (compilar OpenSSL desde el código
+# fuente en vez de enlazar el del sistema): ureq ya trae `native-tls` por su feature de arriba, y
+# Cargo unifica las features de una misma versión resuelta entre todo el árbol de dependencias.
+# Sin esto, el ejecutable de Linux pasaría a depender en tiempo de ejecución de libssl.so.3/
+# libcrypto.so.3 del sistema por culpa de una función (la autoactualización) que debe poder
+# fallar en silencio, no impedir que la app arranque. En Windows y macOS no hace nada (ese
+# backend de `native-tls` ni siquiera se compila ahí).
+native-tls = { version = "0.2.18", features = ["vendored"] }
 
 [target.'cfg(windows)'.dependencies]
 # Para el botón "Mostrar panel ASIO": una dependencia directa, aparte de la que ya trae cpal/asio
