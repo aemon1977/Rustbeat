@@ -110,6 +110,21 @@ unsafe extern "system" {
         height: i32,
         flags: u32,
     ) -> i32;
+    fn GetForegroundWindow() -> HWND;
+    fn GetWindowThreadProcessId(hwnd: HWND, process_id: *mut u32) -> u32;
+}
+
+/// PID dueño de la ventana que tiene el foco real de Windows ahora mismo (ver `crate::focus`):
+/// ni nuestra ventana principal (winit) ni la de un editor de plugin pasan por este módulo para
+/// abrirse, así que esto es solo para preguntarle al sistema quién tiene el foco de verdad.
+pub fn foreground_pid() -> Option<u32> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (thread != 0 && pid != 0).then_some(pid)
 }
 
 unsafe extern "system" fn window_proc(

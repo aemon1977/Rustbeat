@@ -15,6 +15,7 @@ mod effects;
 mod eq;
 mod export;
 mod files;
+mod focus;
 mod guard;
 mod remote;
 mod xerr;
@@ -167,6 +168,9 @@ struct FlRustStudioApp {
     /// `restart_audio` siempre arranca el motor nuevo con el cabezal a 0, hay que guardarlo aquí
     /// y reenviarlo al recuperar el foco, o un pausado/buscado a mitad de canción se pierde.
     auto_close_resume_step: Option<f32>,
+    /// Desde cuándo el foco real está fuera de Rustbeat sin interrupción (ver `handle_auto_close`
+    /// / `FOCUS_RELEASE_DEBOUNCE`): se reinicia a `None` en cuanto vuelve a ser nuestro.
+    unfocused_since: Option<std::time::Instant>,
     /// Copia en memoria de `Settings::auto_close`, refrescada en cada `restart_audio()`: evita
     /// leer el fichero de preferencias en cada fotograma solo para mirar un booleano.
     auto_close_enabled: bool,
@@ -200,6 +204,30 @@ fn alignment_delta_seconds(capture: std::time::Instant, playback: std::time::Ins
         capture.duration_since(playback).as_secs_f32()
     } else {
         -playback.duration_since(capture).as_secs_f32()
+    }
+}
+
+/// Cuánto tiempo seguido fuera de Rustbeat hace falta antes de soltar el audio por «cierre
+/// automático» (ver `FlRustStudioApp::handle_auto_close`): abrir el editor de un propio plugin, o
+/// un cambio de foco pasajero entre ventanas, también hace que la principal pierda el foco un
+/// instante y no debe disparar nada.
+const FOCUS_RELEASE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Si el foco real está dentro de Rustbeat ahora mismo (ver `handle_auto_close`).
+/// - `main_focused`: lo que dice egui de su propia ventana principal.
+/// - `foreground_is_ours`: si se pudo saber el PID de la ventana activa del sistema operativo,
+///   si ese PID es nuestro (proceso principal o uno de los plugins en proceso aparte).
+/// - `has_open_editor`: hay algún editor de plugin abierto ahora mismo.
+fn is_window_focus_ours(main_focused: bool, foreground_is_ours: Option<bool>, has_open_editor: bool) -> bool {
+    if main_focused {
+        return true;
+    }
+    match foreground_is_ours {
+        Some(ours) => ours,
+        // No se pudo saber el PID de la ventana activa (sin X11/XWayland, Wayland puro, gestor
+        // de ventanas sin EWMH…): con un editor de plugin abierto, mejor mantener el
+        // comportamiento de siempre (no soltar) que arriesgarse a un falso "se ha ido".
+        None => has_open_editor,
     }
 }
 
@@ -312,6 +340,7 @@ impl FlRustStudioApp {
             was_playing: false,
             audio_released_for_focus: false,
             auto_close_resume_step: None,
+            unfocused_since: None,
             auto_close_enabled: audio_settings::Settings::load().auto_close,
             eq_window: (None, None),
             last_expanded_fx: None,
@@ -1698,6 +1727,31 @@ use egui::{Key, Modifiers};
         }
     }
 
+    /// Nombre del plugin al que se refiere `target` (para volver a abrir su ventana tras
+    /// `restart_audio`, ver más abajo): el mismo texto que ya se guarda junto al `Target` al
+    /// pedir abrir la ventana por primera vez (ver `ui::plugins::params`).
+    fn plugin_name_for(&self, target: &clap_host::Target) -> Option<String> {
+        match target {
+            clap_host::Target::Effect(fx_id, _) => self
+                .project
+                .mixer_tracks
+                .iter()
+                .flat_map(|t| &t.effects)
+                .find(|e| e.id == *fx_id)
+                .and_then(|e| e.plugin.as_ref())
+                .map(|p| p.name.clone()),
+            clap_host::Target::Instrument(channel_id, _) => self
+                .project
+                .channels
+                .iter()
+                .find(|c| &c.id == channel_id)
+                .and_then(|c| match &c.instrument {
+                    model::ChannelInstrument::Clap(p) => Some(p.name.clone()),
+                    _ => None,
+                }),
+        }
+    }
+
     /// Reabre el motor de audio con la configuración guardada (dispositivo, par de salidas, frecuencia, búfer)
     fn restart_audio(&mut self) {
         if self.recorder.is_some() {
@@ -1706,6 +1760,14 @@ use egui::{Key, Modifiers};
         }
         self.audio.send(AudioCommand::Stop);
         self.plugins.capture_states(&mut self.project);
+        // `reset()` cierra sin más la ventana de cualquier editor abierto: si el usuario acaba
+        // de volver haciendo clic justo en esa ventana (ver `handle_auto_close`), destruirla
+        // ahora sería soltársela en la cara. Guardar a qué se refería para reabrirla después.
+        let reopen_editor = self
+            .plugins
+            .window_open()
+            .cloned()
+            .and_then(|target| self.plugin_name_for(&target).map(|name| (target, name)));
         self.plugins.reset();
         self.monitor_input = None;
         self.monitor_feed = None;
@@ -1719,56 +1781,59 @@ use egui::{Key, Modifiers};
         self.monitor_all_sent = None;
         self.apply_live_midi_settings(settings.midi);
         self.sync_audio();
+        if let Some((target, name)) = reopen_editor {
+            if let Err(e) = self.plugins.open_window(target, &name) {
+                self.notice = Some(format!("{name}: {e}"));
+            }
+        }
         self.hint = format!("Audio reiniciado: {}", self.audio.telemetry.audio_device_name.lock());
     }
 
-    /// «Cierre automático»: suelta el dispositivo cuando la ventana pierde el foco (nunca mientras
-    /// se reproduce o se graba) y lo reabre al recuperarlo. En egui/eframe esto llega como un
-    /// `Event::WindowFocused` en vez de un campo que se pueda leer en cualquier momento.
+    /// «Cierre automático»: suelta el dispositivo cuando el foco real del sistema operativo se va
+    /// de verdad a otro programa (nunca mientras se reproduce o se graba) y lo reabre al
+    /// recuperarlo. Se mira cada fotograma (no por eventos sueltos de la ventana principal, que
+    /// no llegan si el foco se va directamente del editor de un plugin a otra app sin pasar por
+    /// la principal) y con un pequeño margen de espera para no reaccionar a estados pasajeros
+    /// (abrir el propio editor de un plugin también hace que la principal pierda el foco un
+    /// instante).
     fn handle_auto_close(&mut self, ctx: &egui::Context) {
         if !self.auto_close_enabled {
+            self.unfocused_since = None;
             return;
         }
-        // El último evento del fotograma, no el primero: si hubo varios cambios de foco seguidos
-        // (p. ej. un diálogo de archivo nativo, que bloquea el hilo y entrega de golpe todo lo
-        // acumulado al volver), lo que importa es dónde quedó el foco al final, no a medias.
-        let focus_change = ctx.input(|i| {
-            i.events.iter().rev().find_map(|e| match e {
-                egui::Event::WindowFocused(focused) => Some(*focused),
-                _ => None,
-            })
-        });
-        match focus_change {
-            Some(false) => {
-                let playing = self.audio.telemetry.is_playing.load(std::sync::atomic::Ordering::Relaxed);
-                // Abrir el editor de un plugin es otra ventana del propio Rustbeat: la principal
-                // pierde el foco del sistema operativo igual que si se hubiera ido a otro programa,
-                // pero no hay que soltar el audio por eso.
-                if !playing && self.recorder.is_none() && !self.audio_released_for_focus && !self.plugins.has_open_window() {
-                    // Mismo cuidado que `restart_audio`: guardar los cambios de los plugins y
-                    // soltar también la entrada de monitorización, no solo la salida, o se queda
-                    // un dispositivo de entrada abierto sin motivo mientras el audio está suelto.
-                    self.plugins.capture_states(&mut self.project);
-                    self.auto_close_resume_step = Some(self.audio.telemetry.playhead_step());
-                    self.monitor_input = None;
-                    self.monitor_feed = None;
-                    self.audio.stop();
-                    self.audio_released_for_focus = true;
-                    self.hint = "Audio soltado: la ventana perdió el foco (cierre automático)".into();
+        let main_focused = ctx.input(|i| i.focused);
+        let foreground_is_ours = crate::focus::foreground_pid().map(|pid| self.plugins.is_our_window(pid));
+        let ours = is_window_focus_ours(main_focused, foreground_is_ours, self.plugins.has_open_window());
+        if ours {
+            self.unfocused_since = None;
+            if self.audio_released_for_focus {
+                self.restart_audio();
+                // `restart_audio` siempre arranca con el cabezal a 0: recuperar dónde estaba
+                // antes de soltar el audio, o un pausado/buscado a mitad de canción se pierde.
+                if let Some(step) = self.auto_close_resume_step.take() {
+                    self.audio.send(AudioCommand::SeekStep(step));
                 }
             }
-            Some(true) => {
-                if self.audio_released_for_focus {
-                    self.restart_audio();
-                    // `restart_audio` siempre arranca con el cabezal a 0: recuperar dónde estaba
-                    // antes de soltar el audio, o un pausado/buscado a mitad de canción se pierde.
-                    if let Some(step) = self.auto_close_resume_step.take() {
-                        self.audio.send(AudioCommand::SeekStep(step));
-                    }
-                }
-            }
-            None => {}
+            return;
         }
+        let playing = self.audio.telemetry.is_playing.load(std::sync::atomic::Ordering::Relaxed);
+        if playing || self.recorder.is_some() || self.audio_released_for_focus {
+            return;
+        }
+        let since = *self.unfocused_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < FOCUS_RELEASE_DEBOUNCE {
+            return;
+        }
+        // Mismo cuidado que `restart_audio`: guardar los cambios de los plugins y soltar también
+        // la entrada de monitorización, no solo la salida, o se queda un dispositivo de entrada
+        // abierto sin motivo mientras el audio está suelto.
+        self.plugins.capture_states(&mut self.project);
+        self.auto_close_resume_step = Some(self.audio.telemetry.playhead_step());
+        self.monitor_input = None;
+        self.monitor_feed = None;
+        self.audio.stop();
+        self.audio_released_for_focus = true;
+        self.hint = "Audio soltado: la ventana perdió el foco (cierre automático)".into();
     }
 
     fn sync_audio(&mut self) {
@@ -2727,6 +2792,23 @@ mod tests {
     use crate::model::{EffectType, MixerEffect, SampleBuffer};
     use crate::wav::load_wav;
     use std::sync::Arc;
+
+    #[test]
+    fn window_focus_ours_prefers_the_main_window_then_the_real_foreground_pid() {
+        // La principal manda siempre, pase lo que pase con el resto.
+        assert!(is_window_focus_ours(true, Some(false), false));
+        assert!(is_window_focus_ours(true, None, false));
+        // Sin la principal, pero el PID activo es nuestro (editor de plugin, local o remoto).
+        assert!(is_window_focus_ours(false, Some(true), false));
+        assert!(is_window_focus_ours(false, Some(true), true));
+        // Sin la principal y el PID activo es de otro programa: nos hemos ido de verdad.
+        assert!(!is_window_focus_ours(false, Some(false), true));
+        assert!(!is_window_focus_ours(false, Some(false), false));
+        // No se pudo saber el PID activo (sin X11/XWayland, Wayland puro…): con un editor
+        // abierto, mantener el comportamiento de siempre (no soltar); sin editor, sí soltar.
+        assert!(is_window_focus_ours(false, None, true));
+        assert!(!is_window_focus_ours(false, None, false));
+    }
 
     #[test]
     fn the_count_in_margin_is_cut_from_the_take() {

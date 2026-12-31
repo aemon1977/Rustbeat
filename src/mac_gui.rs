@@ -119,3 +119,25 @@ impl HostWindow {
         }
     }
 }
+
+/// PID de la app que tiene el foco real de macOS ahora mismo (ver `crate::focus`). Sirve tanto
+/// para el editor de un plugin en proceso aparte (otra app por completo, con su propio PID) como,
+/// en teoría, para uno local (comparte proceso con la ventana principal): no hace falta
+/// distinguir los dos casos, ambos acaban comparándose contra el mismo `std::process::id()` o el
+/// PID del hijo remoto en `Rack::is_our_window`.
+pub fn foreground_pid() -> Option<u32> {
+    unsafe {
+        let get_id: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const () as usize);
+        let workspace = get_id(class("NSWorkspace"), sel("sharedWorkspace"));
+        if workspace.is_null() {
+            return None;
+        }
+        let app = get_id(workspace, sel("frontmostApplication"));
+        if app.is_null() {
+            return None;
+        }
+        let get_pid: extern "C" fn(Id, Sel) -> i32 = std::mem::transmute(objc_msgSend as *const () as usize);
+        let pid = get_pid(app, sel("processIdentifier"));
+        (pid > 0).then_some(pid as u32)
+    }
+}

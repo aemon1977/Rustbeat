@@ -982,6 +982,14 @@ impl Rack {
         self.window.is_some() || self.vst_window.is_some() || self.remote_gui.is_some()
     }
 
+    /// Para «Cierre automático» (ver `crate::focus::foreground_pid`): si la ventana que tiene el
+    /// foco real del sistema operativo ahora mismo pertenece a este proceso o a uno de los
+    /// plugins en proceso aparte, el usuario sigue en Rustbeat aunque la principal haya perdido
+    /// el foco (p. ej. está en el editor de un plugin).
+    pub fn is_our_window(&self, pid: u32) -> bool {
+        pid == std::process::id() || self.remote.values().any(|c| c.pid() == pid)
+    }
+
     pub fn close_window(&mut self) {
         self.vst_window = None;
         if let Some(target) = self.remote_gui.take() {

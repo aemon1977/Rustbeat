@@ -641,7 +641,8 @@ impl RemoteControl {
         (r.take(1).ok()?[0] == 1).then(|| r.str().ok()).flatten()
     }
 
-    #[cfg(test)]
+    /// PID real del proceso aparte: para reconocer su ventana de editor como "nuestra" al mirar
+    /// el foco real del sistema operativo (ver `Rack::is_our_window` / «cierre automático»).
     pub fn pid(&self) -> u32 {
         self.child.as_ref().map_or(0, |c| c.id())
     }

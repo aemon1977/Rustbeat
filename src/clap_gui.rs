@@ -276,11 +276,12 @@ pub(crate) fn create_window(
             .map_err(|e| text(&e))?
             .atom)
     };
-    let (protocols, delete, utf8, name) = (
+    let (protocols, delete, utf8, name, wm_pid) = (
         atom(b"WM_PROTOCOLS")?,
         atom(b"WM_DELETE_WINDOW")?,
         atom(b"UTF8_STRING")?,
         atom(b"_NET_WM_NAME")?,
+        atom(b"_NET_WM_PID")?,
     );
     connection
         .change_property32(
@@ -289,6 +290,18 @@ pub(crate) fn create_window(
             protocols,
             AtomEnum::ATOM,
             &[delete],
+        )
+        .map_err(|e| text(&e))?;
+    // Para que «cierre automático» (ver `crate::focus`) pueda reconocer esta ventana como
+    // nuestra al mirar el foco real del sistema operativo, sea o no el mismo proceso que la
+    // ventana principal (un plugin en proceso aparte crea la suya con este mismo código).
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            window,
+            wm_pid,
+            AtomEnum::CARDINAL,
+            &[std::process::id()],
         )
         .map_err(|e| text(&e))?;
     connection
