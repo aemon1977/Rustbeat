@@ -163,6 +163,10 @@ struct FlRustStudioApp {
     /// «Cierre automático»: si el dispositivo de audio está soltado ahora mismo porque la ventana
     /// perdió el foco (para que otro programa pueda usarlo mientras tanto); se reabre al recuperarlo.
     audio_released_for_focus: bool,
+    /// Cabezal de reproducción en el momento de soltar el audio por «cierre automático»: como
+    /// `restart_audio` siempre arranca el motor nuevo con el cabezal a 0, hay que guardarlo aquí
+    /// y reenviarlo al recuperar el foco, o un pausado/buscado a mitad de canción se pierde.
+    auto_close_resume_step: Option<f32>,
     /// Copia en memoria de `Settings::auto_close`, refrescada en cada `restart_audio()`: evita
     /// leer el fichero de preferencias en cada fotograma solo para mirar un booleano.
     auto_close_enabled: bool,
@@ -307,6 +311,7 @@ impl FlRustStudioApp {
             param_decoder: Default::default(),
             was_playing: false,
             audio_released_for_focus: false,
+            auto_close_resume_step: None,
             auto_close_enabled: audio_settings::Settings::load().auto_close,
             eq_window: (None, None),
             last_expanded_fx: None,
@@ -1734,6 +1739,13 @@ use egui::{Key, Modifiers};
                 // pierde el foco del sistema operativo igual que si se hubiera ido a otro programa,
                 // pero no hay que soltar el audio por eso.
                 if !playing && self.recorder.is_none() && !self.audio_released_for_focus && !self.plugins.has_open_window() {
+                    // Mismo cuidado que `restart_audio`: guardar los cambios de los plugins y
+                    // soltar también la entrada de monitorización, no solo la salida, o se queda
+                    // un dispositivo de entrada abierto sin motivo mientras el audio está suelto.
+                    self.plugins.capture_states(&mut self.project);
+                    self.auto_close_resume_step = Some(self.audio.telemetry.playhead_step());
+                    self.monitor_input = None;
+                    self.monitor_feed = None;
                     self.audio.stop();
                     self.audio_released_for_focus = true;
                     self.hint = "Audio soltado: la ventana perdió el foco (cierre automático)".into();
@@ -1742,6 +1754,11 @@ use egui::{Key, Modifiers};
             Some(true) => {
                 if self.audio_released_for_focus {
                     self.restart_audio();
+                    // `restart_audio` siempre arranca con el cabezal a 0: recuperar dónde estaba
+                    // antes de soltar el audio, o un pausado/buscado a mitad de canción se pierde.
+                    if let Some(step) = self.auto_close_resume_step.take() {
+                        self.audio.send(AudioCommand::SeekStep(step));
+                    }
                 }
             }
             None => {}
