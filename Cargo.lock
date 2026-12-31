@@ -3328,7 +3328,7 @@ checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "rustbeat"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "asio-sys",
  "base64 0.22.1",
