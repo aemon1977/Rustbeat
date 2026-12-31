@@ -291,6 +291,63 @@ fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic:
     Ok((stream, entries, exits, errors))
 }
 
+/// Prueba directamente con `asio-sys`, sin pasar por `cpal`: registra el callback de eventos del
+/// driver (`add_event_callback`) ANTES de arrancar, para ver si el driver manda un
+/// `kAsioResetRequest`/`kAsioResyncRequest` justo al empezar — cpal ignora esos mensajes a
+/// propósito mientras el flujo está "Starting" (algunos drivers USB los mandan de forma espuria),
+/// así que si FL Studio ASIO manda uno de verdad y espera a que el host reinicie, nunca llegaríamos
+/// a verlo por el callback de error de cpal.
+#[cfg(all(windows, feature = "asio"))]
+fn raw_asio_probe(line: &mut dyn FnMut(&str)) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let asio = asio_sys::Asio::new();
+    let driver = match asio.load_driver("FL Studio ASIO") {
+        Ok(d) => d,
+        Err(e) => {
+            line(&format!("[asio-sys] ERROR al cargar el driver: {e}"));
+            return;
+        }
+    };
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = events.clone();
+    driver.add_event_callback(move |event| {
+        events_cb.lock().unwrap().push(format!("{event:?}"));
+        true
+    });
+    let count = Arc::new(AtomicU64::new(0));
+    let count_cb = count.clone();
+    driver.add_callback(move |_info| {
+        count_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    let channels = match driver.channels() {
+        Ok(c) => c,
+        Err(e) => {
+            line(&format!("[asio-sys] ERROR al pedir canales: {e}"));
+            return;
+        }
+    };
+    line(&format!("[asio-sys] canales: entradas={}, salidas={}", channels.ins, channels.outs));
+    if let Err(e) = driver.prepare_output_stream(None, 2.min(channels.outs.max(0) as usize).max(1), None) {
+        line(&format!("[asio-sys] ERROR al preparar el flujo de salida: {e}"));
+        return;
+    }
+    if let Err(e) = driver.start() {
+        line(&format!("[asio-sys] ERROR al arrancar: {e}"));
+        return;
+    }
+    line("[asio-sys] arrancado, observando 5s...");
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(500));
+        line(&format!("[asio-sys] callbacks={}", count.load(Ordering::Relaxed)));
+        for e in events.lock().unwrap().drain(..) {
+            line(&format!("[asio-sys] EVENTO: {e}"));
+        }
+    }
+}
+
 fn asio_probe() {
     use std::io::Write;
     use std::sync::atomic::Ordering;
@@ -369,6 +426,13 @@ fn asio_probe() {
             audio.telemetry.xruns.load(Ordering::Relaxed),
             audio.telemetry.stream_errors.load(Ordering::Relaxed)
         );
+    }
+
+    line!("-- E: asio-sys directo (sin cpal), registrando eventos del driver --");
+    #[cfg(all(windows, feature = "asio"))]
+    {
+        let mut emit = |s: &str| line!("{s}");
+        raw_asio_probe(&mut emit);
     }
 
     line!("=== fin de la prueba, log en {} ===", log_path.display());
