@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::time::Instant;
 
 /// Envoltorio para compartir un puntero entre hilos: `*mut T` no es `Sync` por defecto, pero aquí
 /// es seguro siempre que cada valor de `i` se entregue a un único hilo una sola vez mientras el
@@ -115,6 +116,31 @@ pub fn bend_at(curve: &[(f32, f32)], t: f32) -> f32 {
     curve.last().map_or(0.0, |p| p.1)
 }
 
+/// Foto coherente del transporte, publicada una vez por buffer de audio y consumida por
+/// `MasterSyncSender` (`src/midi_sync.rs`) para decidir qué mandar por MIDI. Todo en pasos
+/// (steps), como el resto del motor; el hilo de sincronización los convierte a ticks de 24 ppqn.
+#[derive(Clone, Copy)]
+pub struct ClockSnapshot {
+    /// Transporte realmente sonando (no durante la cuenta atrás: ver `AudioCore::render_block`).
+    pub running: bool,
+    /// Crece cada vez que arranca una tanda de reproducción nueva (Play, un seek, fin de cuenta
+    /// atrás). Un cambio de época con `running` ya a true es un reinicio (p. ej. un seek durante
+    /// la reproducción), no una continuación.
+    pub epoch: u32,
+    /// Paso en el que empezó la tanda actual (la época de arriba).
+    pub origin: f64,
+    /// Paso actual del cabezal, en el momento de esta foto (no necesariamente el mismo "origin":
+    /// puede llevar ya varias vueltas de bucle). Lo usa un sender que arranca a mitad de
+    /// reproducción, que no vivió el `origin` real y necesita la posición actual para su SPP.
+    pub position: f64,
+    /// Pasos avanzados desde `origin`, monótono incluso a través de un bucle.
+    pub steps: f64,
+    pub steps_per_sec: f64,
+    /// Instante (reloj del sistema) al que corresponde este `steps`/`position`: el final del
+    /// buffer que se acaba de procesar, no el momento de publicarlo.
+    pub end_at: Instant,
+}
+
 pub struct AudioTelemetry {
     pub is_playing: AtomicBool,
     pub recording_marker: Mutex<Option<RecordingMarker>>,
@@ -141,6 +167,12 @@ pub struct AudioTelemetry {
     pub analyzer: Mutex<Vec<f32>>,
     /// Cambios de expresión por nota (MPE) mientras suena el transporte: (nota, EXPR_*, valor, paso)
     pub expression: Mutex<Vec<(i32, u8, f32, f32)>>,
+    /// Foto del transporte para `MasterSyncSender` (ver `ClockSnapshot`). Un `Mutex` normal, no
+    /// atómicos sueltos: el hilo de sincronización necesita los campos todos a la vez y coherentes
+    /// entre sí (una `epoch` nueva con un `origin` todavía del paso anterior le haría mandar
+    /// Start/Continue mal). El callback de audio usa `try_lock` y se salta la publicación si está
+    /// ocupado (prioriza el audio real); el hilo de sincronización no es tiempo real y puede esperar.
+    pub clock: Mutex<ClockSnapshot>,
     /// Resultado real de pedirle al sistema operativo la prioridad del hilo de audio: ver las
     /// constantes `PRIORITY_*`. Empieza en `PRIORITY_NORMAL` y lo fija el propio hilo en su primer
     /// callback (no se puede saber antes de que el hilo exista de verdad).
@@ -238,6 +270,15 @@ impl AudioTelemetry {
             analyzer_track: AtomicU32::new(0),
             analyzer: Mutex::new(vec![0.0; crate::eq::SPECTRUM_SIZE]),
             expression: Mutex::new(Vec::new()),
+            clock: Mutex::new(ClockSnapshot {
+                running: false,
+                epoch: 0,
+                origin: 0.0,
+                position: 0.0,
+                steps: 0.0,
+                steps_per_sec: 0.0,
+                end_at: Instant::now(),
+            }),
             priority_status: AtomicU8::new(PRIORITY_NORMAL),
             safe_overload_active: AtomicBool::new(false),
             using_asio: AtomicBool::new(false),
@@ -308,6 +349,15 @@ pub struct AudioCore {
     pub playing: bool,
     pub playhead_step: f64,
     pub just_started: bool,
+    /// Época del reloj MIDI maestro: crece cada vez que arranca una tanda de reproducción nueva
+    /// (Play, un seek, o que termine la cuenta atrás), para que `MasterSyncSender` sepa que debe
+    /// reiniciar en vez de seguir sumando ticks a una tanda anterior.
+    clock_epoch: u32,
+    /// Paso donde empezó la tanda actual (lo que vale `playhead_step` al fijar `clock_epoch`).
+    clock_origin: f64,
+    /// Pasos avanzados desde `clock_origin`, monotono incluso si el bucle hace que `playhead_step`
+    /// retroceda — de ahí que `MasterSyncSender` derive los ticks de esto y no de `playhead_step`.
+    clock_steps: f64,
     pub project: ProjectState,
     pub synth_voices: Vec<SynthVoice>,
     pub fm_voices: Vec<FmVoice>,
@@ -470,6 +520,9 @@ impl AudioCore {
             playing: false,
             playhead_step: 0.0,
             just_started: false,
+            clock_epoch: 0,
+            clock_origin: 0.0,
+            clock_steps: 0.0,
             compensation: Default::default(),
             user_delay: (0..MIXER_TRACKS).map(|_| Default::default()).collect(),
             user_delay_send: (0..MIXER_TRACKS).map(|_| Default::default()).collect(),
@@ -1650,6 +1703,23 @@ impl AudioCore {
         self.project.bpm.max(30.0) as f64 / 60.0 * 4.0 / self.sample_rate as f64
     }
 
+    /// Foto del transporte para `MasterSyncSender`, correspondiente al instante `end_at` (el final
+    /// del buffer que se acaba de procesar). `running` excluye la cuenta atrás a propósito: durante
+    /// ella el cabezal no se mueve, así que el reloj externo no debe arrancar todavía (ver
+    /// `AudioTelemetry::is_playing`, que sí incluye la cuenta atrás para la UI/grabación, que es un
+    /// uso distinto).
+    pub fn clock_snapshot(&self, end_at: Instant) -> ClockSnapshot {
+        ClockSnapshot {
+            running: self.playing,
+            epoch: self.clock_epoch,
+            origin: self.clock_origin,
+            position: self.playhead_step,
+            steps: self.clock_steps,
+            steps_per_sec: self.steps_per_sample() * self.sample_rate as f64,
+            end_at,
+        }
+    }
+
     /// Los instrumentos generan por bloques; volumen, pan, silencio y solo del canal se aplican aquí
     fn render_instruments(&mut self, frames: usize) {
         self.instrument_mix.clear();
@@ -2056,6 +2126,12 @@ impl AudioCore {
                 let end_step = start_step + chunk as f64 * steps_per_sample;
                 let inc_start = self.just_started;
                 self.just_started = false;
+                if inc_start {
+                    self.clock_epoch = self.clock_epoch.wrapping_add(1);
+                    self.clock_origin = start_step;
+                    self.clock_steps = 0.0;
+                }
+                self.clock_steps += end_step - start_step;
 
                 if end_step >= loop_end {
                     self.schedule_range(start_step, loop_end, inc_start);
@@ -2824,6 +2900,12 @@ impl AudioEngineHandle {
                 tel_bg
                     .playhead_step_bits
                     .store((core.playhead_step as f32).to_bits(), Ordering::Relaxed);
+                if let Some(mut clock) = tel_bg.clock.try_lock() {
+                    // `deadline + period`, no `Instant::now()`: ese es el instante al que de
+                    // verdad corresponde este bloque (el reloj de este hilo "silencioso" marca el
+                    // paso cada `period`, no en cuanto `render_block` termina de calcular).
+                    *clock = core.clock_snapshot(deadline + period);
+                }
                 for i in 0..MIXER_TRACKS {
                     tel_bg.peaks_l[i].store(core.peaks_l[i].to_bits(), Ordering::Relaxed);
                     tel_bg.peaks_r[i].store(core.peaks_r[i].to_bits(), Ordering::Relaxed);
@@ -3287,6 +3369,13 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             tel_cb
                 .playhead_step_bits
                 .store((core.playhead_step as f32).to_bits(), Ordering::Relaxed);
+            if let Some(mut clock) = tel_cb.clock.try_lock() {
+                // Dos buffers, no uno: `start_t` es cuando ESTE callback empezó a calcular, pero
+                // con doble búfer este audio no se oye hasta que acabe el bloque que ya estaba en
+                // cola (uno) más la duración de este (otro) — un solo buffer se quedaba corto.
+                let buffer = std::time::Duration::from_secs_f64(frames as f64 / sr as f64);
+                *clock = core.clock_snapshot(start_t + buffer * 2);
+            }
             let voices = core.fm_voices.len()
                 + core.synth_voices.len()
                 + core.drum_voices.len()
@@ -3405,5 +3494,81 @@ mod output_tests {
         let mut unsigned = [0u16; 4];
         write_output(&mut unsigned, 4, 0, &[0.0], &[0.0], &[], &[]);
         assert_eq!(unsigned, [32768; 4]);
+    }
+}
+
+/// `ClockSnapshot`/`clock_*`: lo que `MasterSyncSender` (src/midi_sync.rs) necesita de `AudioCore`.
+/// Aquí se prueba la parte "motor" (qué publica); la parte "decisión" (qué manda y cuándo, a
+/// partir de esa foto) se prueba a su vez en `midi_sync.rs`, sin necesitar un `AudioCore` de
+/// verdad. Sin estas dos capas por separado, unas pruebas de `advance` correctas podrían esconder
+/// un cableado real equivocado (una `AudioCore` que publicara los campos que no tocan).
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn count_in_never_reports_running() {
+        let mut p = ProjectState::new_empty();
+        p.bpm = 120.0;
+        let mut core = AudioCore::new(44100.0, p);
+        core.handle_command(AudioCommand::CountIn(8.0));
+        let (mut l, mut r) = ([0.0f32; 128], [0.0f32; 128]);
+        core.render_block(&mut l, &mut r);
+        assert!(core.count_in > 0.0, "la cuenta atrás no debería haber terminado ya con tan pocos frames");
+        assert!(!core.playing);
+        assert!(!core.clock_snapshot(Instant::now()).running);
+    }
+
+    #[test]
+    fn loop_wrap_keeps_clock_steps_monotonic() {
+        let mut p = ProjectState::new_empty();
+        p.bpm = 300.0; // alto a propósito: cruza el bucle de 16 pasos muchas veces en pocos bloques
+        let mut core = AudioCore::new(44100.0, p);
+        core.handle_command(AudioCommand::Play);
+        let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+        let mut last_steps = 0.0;
+        for _ in 0..200 {
+            core.render_block(&mut l, &mut r);
+            assert!(
+                core.clock_steps >= last_steps,
+                "clock_steps no debe retroceder nunca, tampoco al volver al principio del bucle"
+            );
+            last_steps = core.clock_steps;
+        }
+        assert!(
+            last_steps > 16.0,
+            "en 200 bloques debe haber acumulado más pasos que un solo bucle de 16, luego ha envuelto al menos una vez"
+        );
+    }
+
+    #[test]
+    fn play_and_seek_each_bump_the_clock_epoch() {
+        let p = ProjectState::new_empty();
+        let mut core = AudioCore::new(44100.0, p);
+        let epoch0 = core.clock_epoch;
+        core.handle_command(AudioCommand::Play);
+        let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+        core.render_block(&mut l, &mut r);
+        let epoch1 = core.clock_epoch;
+        assert_ne!(epoch0, epoch1, "Play debe iniciar una tanda nueva");
+        core.handle_command(AudioCommand::SeekStep(4.0));
+        core.render_block(&mut l, &mut r);
+        let epoch2 = core.clock_epoch;
+        assert_ne!(epoch1, epoch2, "un seek durante la reproducción también debe iniciar una tanda nueva");
+    }
+
+    #[test]
+    fn play_before_loop_start_reports_loop_start_as_origin() {
+        let mut p = ProjectState::new_empty();
+        p.loop_mode = LoopMode::Song;
+        p.song_loop_start = Some(8.0);
+        p.song_loop_end = Some(24.0);
+        let mut core = AudioCore::new(44100.0, p);
+        core.playhead_step = 0.0; // antes del inicio del bucle
+        core.handle_command(AudioCommand::Play);
+        let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+        core.render_block(&mut l, &mut r);
+        assert_eq!(core.clock_origin, 8.0);
     }
 }

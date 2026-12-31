@@ -1900,6 +1900,11 @@ use egui::{Key, Modifiers};
         self.auto_close_resume_step = Some(self.audio.telemetry.playhead_step());
         self.monitor_input = None;
         self.monitor_feed = None;
+        // Igual que en `restart_audio`: suelta el hilo de sincronización maestra antes de soltar
+        // el audio, no después. Aquí nunca se llega con el transporte sonando (el guard de arriba
+        // ya ha vuelto), pero dejar el hilo vivo mientras el audio está suelto solo retendría de
+        // balde el `Arc<AudioTelemetry>` del motor que se acaba de apagar.
+        self.master_sync = None;
         self.audio.stop();
         self.audio_released_for_focus = true;
         self.hint = "Audio soltado: la ventana perdió el foco (cierre automático)".into();
