@@ -253,7 +253,7 @@ fn asio_shared_input() -> bool {
 /// salidas + 1).
 type ProbeErrors = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicU64>, ProbeErrors), String> {
+fn raw_output_probe(sine: bool) -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicU64>, ProbeErrors), String> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let entries = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let exits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -270,14 +270,29 @@ fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic:
         return Err(format!("sonda cruda solo admite F32, el dispositivo pidió {:?}", cfg.sample_format()));
     }
     let channels = cfg.channels() as usize;
+    let sample_rate = cfg.sample_rate() as f32;
     let (e1, e2) = (entries.clone(), exits.clone());
     let errors_cb = errors.clone();
+    // Fase del tono (en muestras, no en frames): si hay tono, se genera un seno de 440Hz a
+    // volumen bajo (0.05) para poder reconocerlo sin ambigüedad en la captura por loopback;
+    // si no, silencio puro — para ver si el "ruido" aparece incluso sin nada que reproducir.
+    let mut phase: f32 = 0.0;
     let stream = device
         .build_output_stream(
             cfg.into(),
             move |data: &mut [f32], _| {
                 e1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                data.fill(0.0);
+                if sine {
+                    for frame in data.chunks_mut(channels) {
+                        let s = (phase * 440.0 * std::f32::consts::TAU / sample_rate).sin() * 0.05;
+                        phase += 1.0;
+                        for ch in frame.iter_mut() {
+                            *ch = s;
+                        }
+                    }
+                } else {
+                    data.fill(0.0);
+                }
                 e2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             },
             // No solo `eprintln!`: en una sesión SSH sin terminal real el búfer de stderr puede no
@@ -287,8 +302,100 @@ fn raw_output_probe() -> Result<(cpal::Stream, std::sync::Arc<std::sync::atomic:
         )
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    let _ = channels;
     Ok((stream, entries, exits, errors))
+}
+
+/// Captura, por loopback WASAPI, lo que de verdad sale por el dispositivo de salida por
+/// defecto del sistema — medición directa e independiente de ASIO/cpal, en vez de deducir por
+/// contadores lo que está sonando de verdad. Requiere que el dispositivo de salida de FL
+/// Studio ASIO sea el mismo que el de salida por defecto de Windows.
+#[cfg(windows)]
+fn wasapi_loopback_probe(line: &mut dyn FnMut(&str), seconds: u64) -> Vec<f32> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let host = match cpal::host_from_id(cpal::HostId::Wasapi) {
+        Ok(h) => h,
+        Err(e) => {
+            line(&format!("[loopback] ERROR al abrir el host WASAPI: {e}"));
+            return Vec::new();
+        }
+    };
+    let device = match host.default_output_device() {
+        Some(d) => d,
+        None => {
+            line("[loopback] no hay dispositivo de salida WASAPI por defecto");
+            return Vec::new();
+        }
+    };
+    let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
+    let config = match device.default_output_config() {
+        Ok(c) => c,
+        Err(e) => {
+            line(&format!("[loopback] ERROR al pedir la configuración: {e}"));
+            return Vec::new();
+        }
+    };
+    line(&format!("[loopback] dispositivo: {name} ({:?})", config));
+    if config.sample_format() != cpal::SampleFormat::F32 {
+        line(&format!("[loopback] formato {:?} no soportado por esta sonda (solo F32)", config.sample_format()));
+        return Vec::new();
+    }
+    let channels = config.channels() as usize;
+    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let samples_cb = samples.clone();
+    let stream = match device.build_input_stream(
+        &config.into(),
+        move |data: &[f32], _| {
+            samples_cb.lock().unwrap().extend_from_slice(data);
+        },
+        |err| eprintln!("[loopback] error de callback: {err}"),
+        None,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            line(&format!("[loopback] ERROR al abrir la captura: {e}"));
+            return Vec::new();
+        }
+    };
+    if let Err(e) = stream.play() {
+        line(&format!("[loopback] ERROR al arrancar la captura: {e}"));
+        return Vec::new();
+    }
+    std::thread::sleep(Duration::from_secs(seconds));
+    drop(stream);
+    let v = samples.lock().unwrap().clone();
+    line(&format!("[loopback] capturadas {} muestras ({} canales)", v.len(), channels));
+    v
+}
+
+/// Pico, RMS y el mayor hueco de silencio seguido (para detectar si la mitad de los búferes
+/// está saliendo en blanco, lo que explicaría un pitido/zumbido periódico).
+fn analyze_samples(line: &mut dyn FnMut(&str), label: &str, samples: &[f32]) {
+    if samples.is_empty() {
+        line(&format!("[{label}] sin muestras capturadas"));
+        return;
+    }
+    let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let rms = (samples.iter().map(|v| v * v).sum::<f32>() / samples.len() as f32).sqrt();
+    let threshold = 0.002f32;
+    let (mut max_run, mut cur_run) = (0usize, 0usize);
+    for &v in samples {
+        if v.abs() < threshold {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    line(&format!(
+        "[{label}] muestras={} pico={:.5} rms={:.5} hueco_de_silencio_mas_largo={} muestras",
+        samples.len(),
+        peak,
+        rms,
+        max_run
+    ));
 }
 
 /// Prueba directamente con `asio-sys`, sin pasar por `cpal`: registra el callback de eventos del
@@ -416,7 +523,7 @@ fn asio_probe(mode: String) {
 
     match mode.as_str() {
         // A0: salida cruda sola, con los contadores crudos del driver además del cierre cpal.
-        "a0" => match raw_output_probe() {
+        "a0" => match raw_output_probe(false) {
             Ok((_stream, entries, exits, errors)) => {
                 for _ in 0..10 {
                     std::thread::sleep(Duration::from_millis(500));
@@ -469,6 +576,50 @@ fn asio_probe(mode: String) {
             }
             let (raw_e, raw_x) = raw_driver_counts();
             line!("[E1] driver_crudo tras la prueba: entradas={raw_e} salidas={raw_x}");
+        }
+
+        // L: mide de verdad lo que sale por el altavoz (loopback WASAPI) mientras ASIO
+        // reproduce primero un tono de 440Hz a volumen bajo (control positivo: si el loopback
+        // no recoge el tono, el problema es el propio método de medida, no ASIO) y luego
+        // silencio puro (para ver si el "ruido tipo grillo" aparece incluso sin nada que
+        // reproducir, lo que apuntaría a que solo se rellena una de las dos mitades del búfer
+        // ASIO y la otra suena con lo que hubiera antes en esa memoria).
+        "l" => {
+            line!("-- L: ASIO con tono de 440Hz (vol. 0.05) + captura por loopback WASAPI --");
+            match raw_output_probe(true) {
+                Ok((_stream, _entries, _exits, errors)) => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    #[cfg(windows)]
+                    {
+                        let mut emit = |s: &str| line!("{s}");
+                        let samples = wasapi_loopback_probe(&mut emit, 3);
+                        let mut emit2 = |s: &str| line!("{s}");
+                        analyze_samples(&mut emit2, "L-tono", &samples);
+                    }
+                    for e in errors.lock().unwrap().drain(..) {
+                        line!("[L] ERROR asio (tono): {e}");
+                    }
+                }
+                Err(e) => line!("[L] ERROR al abrir ASIO con tono: {e}"),
+            }
+
+            line!("-- L: ASIO en silencio + captura por loopback WASAPI --");
+            match raw_output_probe(false) {
+                Ok((_stream, _entries, _exits, errors)) => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    #[cfg(windows)]
+                    {
+                        let mut emit = |s: &str| line!("{s}");
+                        let samples = wasapi_loopback_probe(&mut emit, 3);
+                        let mut emit2 = |s: &str| line!("{s}");
+                        analyze_samples(&mut emit2, "L-silencio", &samples);
+                    }
+                    for e in errors.lock().unwrap().drain(..) {
+                        line!("[L] ERROR asio (silencio): {e}");
+                    }
+                }
+                Err(e) => line!("[L] ERROR al abrir ASIO en silencio: {e}"),
+            }
         }
 
         // R: flujo real de grabación. Motor + Play, luego se abre la entrada CON la salida ya
