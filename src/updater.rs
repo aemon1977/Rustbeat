@@ -54,12 +54,30 @@ struct ReleaseAsset {
 /// 14-20 MB y se quedarían truncados con el límite de serie.
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
+/// `ureq::get`/`ureq::post` (las funciones sueltas del crate) siempre usan el agente global por
+/// defecto, que a su vez siempre usa el proveedor TLS Rustls sin importar qué features de Cargo
+/// estén compiladas. Como este proyecto compila `ureq` con `native-tls` (para no arrastrar
+/// `aws-lc-rs`/`aws-lc-sys`, que necesitan `cmake`/`nasm`), hay que construir el agente a mano
+/// pidiendo explícitamente `TlsProvider::NativeTls`.
+fn https_agent() -> ureq::Agent {
+    ureq::config::Config::builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
+        .build()
+        .new_agent()
+}
+
 /// Comprueba si hay una versión nueva y, si la hay, se sustituye a sí mismo por ella. Nunca
 /// bloquea: la llama `spawn_background_check` desde un hilo aparte. `github_api_base` es
 /// parametrizable para poder apuntar a un host inexistente en los tests, sin tocar la red real.
 fn check_and_self_update(github_api_base: &str) -> Result<(), String> {
+    let agent = https_agent();
     let url = format!("{github_api_base}/repos/aemon1977/Rustbeat/releases/latest");
-    let body: String = ureq::get(&url)
+    let body: String = agent
+        .get(&url)
         .header("User-Agent", "Rustbeat-Updater")
         .call()
         .map_err(|e| e.to_string())?
@@ -78,7 +96,8 @@ fn check_and_self_update(github_api_base: &str) -> Result<(), String> {
         return Ok(());
     };
 
-    let bytes: Vec<u8> = ureq::get(&asset.browser_download_url)
+    let bytes: Vec<u8> = agent
+        .get(&asset.browser_download_url)
         .header("User-Agent", "Rustbeat-Updater")
         .call()
         .map_err(|e| e.to_string())?
@@ -159,6 +178,18 @@ mod tests {
         assert!(!looks_like_a_real_binary(0));
         assert!(!looks_like_a_real_binary(1024));
         assert!(looks_like_a_real_binary(14_878_720));
+    }
+
+    #[test]
+    fn https_agent_can_reach_a_real_https_endpoint() {
+        // `ureq::get` (la función suelta) usa el agente global, que siempre usa Rustls sin
+        // importar qué features de Cargo estén compiladas; con solo `native-tls` compilado eso
+        // falla con "provider Rustls requires feature: rustls". `https_agent()` debe evitarlo.
+        let result = https_agent()
+            .get("https://api.github.com")
+            .header("User-Agent", "Rustbeat-Updater")
+            .call();
+        assert!(result.is_ok(), "esperaba una llamada https correcta, obtuve: {:?}", result.err());
     }
 
     #[test]
