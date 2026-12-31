@@ -196,7 +196,10 @@ struct FlRustStudioApp {
 }
 
 struct AudioTake {
-    recorder: input::Recorder,
+    /// `None` cuando esta toma usa el flujo persistente de `self.monitor_input` en vez de abrir
+    /// uno propio (ver `asio_shared_input`): en ese caso sus muestras se sacan con
+    /// `Recorder::end_take` en vez de con `Recorder::finish_tracks`, que cerraría el flujo.
+    recorder: Option<input::Recorder>,
     routes: Vec<input::RecordingRoute>,
     offset_ms: f32,
     alignment_token: Option<u64>,
@@ -223,6 +226,22 @@ fn alignment_delta_seconds(capture: std::time::Instant, playback: std::time::Ins
 /// un cambio de foco pasajero entre ventanas, también hace que la principal pierda el foco un
 /// instante y no debe disparar nada.
 const FOCUS_RELEASE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Bajo ASIO, un único flujo de entrada (guardado en `FlRustStudioApp::monitor_input`, pese al
+/// nombre) sirve tanto para «Escuchar lo que grabo» como para todas las tomas de grabación de la
+/// sesión, y se queda abierto sin cerrarse entre una cosa y otra. El motivo: ASIO solo admite una
+/// sesión de búferes por proceso (`ASIOCreateBuffers` los crea TODOS —entrada y salida— de golpe,
+/// y destruye los anteriores); cerrar la entrada y volver a abrirla mientras la salida ya está
+/// sonando obliga al driver a recrearlos todos de una vez, y eso deja inválidos los que la salida
+/// ya estaba usando — exactamente el motivo por el que, con ASIO, el clic de cuenta atrás dejaba
+/// de sonar y la toma se cortaba sola al pulsar Grabar.
+///
+/// Bajo WASAPI (o en Linux/macOS, donde `cpal` no tiene este límite) cada toma sigue abriendo y
+/// cerrando su propio flujo, como siempre: ahí no hace falta nada de esto, y cerrar la entrada
+/// cuando no hace falta libera el micrófono para otras aplicaciones.
+fn asio_shared_input() -> bool {
+    cfg!(all(windows, feature = "asio")) && audio_settings::Settings::load().use_asio
+}
 
 /// Si el foco real está dentro de Rustbeat ahora mismo (ver `handle_auto_close`).
 /// - `main_focused`: lo que dice egui de su propia ventana principal.
@@ -972,8 +991,14 @@ impl FlRustStudioApp {
             self.monitor_all_sent = Some(self.monitor_all);
         }
         let wanted = self.monitor_all || self.project.mixer_tracks.iter().any(|t| t.input_monitor);
+        let shared = asio_shared_input();
         if !wanted && self.recorder.is_none() {
-            self.monitor_input = None;
+            // Bajo ASIO, `self.monitor_input` es el mismo flujo que usa `start_audio_take`
+            // (ver `asio_shared_input`): no se suelta solo porque ya no haga falta escuchar,
+            // se queda abierto toda la sesión.
+            if !shared {
+                self.monitor_input = None;
+            }
             self.monitor_failed = false;
             if self.monitor_feed.take().is_some() {
                 self.audio.send(AudioCommand::SetMonitor(None));
@@ -994,7 +1019,7 @@ impl FlRustStudioApp {
             // siguiente fotograma: volvería a quedar abierta pese a haber perdido el foco.
             && !self.audio_released_for_focus
         {
-            match input::Recorder::start_with_monitor(self.monitor_feed.clone(), false) {
+            match input::Recorder::start_with_monitor(self.monitor_feed.clone(), shared) {
                 Ok(input) => {
                     if let Some(warning) = &input.buffer_warning {
                         self.notice = Some(warning.clone());
@@ -1012,7 +1037,10 @@ impl FlRustStudioApp {
     }
 
     fn start_audio_take(&mut self) {
-        self.monitor_input = None;
+        let shared = asio_shared_input();
+        if !shared {
+            self.monitor_input = None;
+        }
         self.monitor_failed = false;
         if self.monitor_feed.is_none() {
             let (feed, reader) = monitor::bridge();
@@ -1020,92 +1048,129 @@ impl FlRustStudioApp {
             self.audio
                 .send(AudioCommand::SetMonitor(Some(Box::new(reader))));
         }
-        match input::Recorder::start_with_monitor(self.monitor_feed.clone(), true) {
-            Ok(recorder) => {
-                let mut routes: Vec<input::RecordingRoute> = self
-                    .project
-                    .mixer_tracks
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter_map(|(m, t)| {
-                        t.record_input.map(|left| input::RecordingRoute {
-                            mixer_track: m,
-                            left: left as usize,
-                            right: t.record_stereo.then_some(left as usize + 1),
-                        })
-                    })
-                    .collect();
-                if routes.is_empty() {
-                    routes.push(input::RecordingRoute {
-                        mixer_track: self.project.selected_mixer_track,
-                        left: 0,
-                        right: (recorder.channels > 1).then_some(1),
-                    });
-                }
-                if let Err(error) = recorder.validate_routes(&routes) {
-                    self.hint = error;
-                    return;
-                }
-                let playing = self
-                    .audio
-                    .telemetry
-                    .is_playing
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let was_pattern = self.project.loop_mode == LoopMode::Pattern;
-                let start_step = if !was_pattern {
-                    self.audio.telemetry.playhead_step()
-                } else {
-                    0.0
-                };
-                self.project.loop_mode = LoopMode::Song;
-                self.sync_audio();
-                self.audio.send(AudioCommand::SetRecording(true));
-                // en modo Patrón el cabezal es local al patrón: hay que llevarlo al inicio de la canción
-                if !playing || was_pattern {
-                    self.audio.send(AudioCommand::SeekStep(start_step));
-                }
-                let settings = audio_settings::Settings::load();
-                self.audio.send(AudioCommand::ClickWhileRecording(settings.record_click));
-                let count_in_steps = if settings.count_in_disabled {
-                    0.0
-                } else {
-                    self.project.steps_per_bar() * if settings.count_in_two_bars { 2.0 } else { 1.0 }
-                };
-                if count_in_steps > 0.0 {
-                    self.audio.send(AudioCommand::SeekStep(start_step));
-                    self.audio.send(AudioCommand::CountIn(count_in_steps as f64));
-                } else {
-                    self.audio.send(AudioCommand::Play);
-                }
-                let alignment_token = if settings.disable_recording_alignment {
-                    None
-                } else {
-                    let token = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as u64;
-                    *self.audio.telemetry.recording_marker.lock() = None;
-                    self.audio.send(AudioCommand::MarkRecording(token));
-                    Some(token)
-                };
-                let source = recorder.device_name.clone();
-                let buffer_warning = recorder.buffer_warning.clone();
-                self.recorder = Some(AudioTake {
-                    recorder,
-                    routes,
-                    offset_ms: settings.recording_offset_ms,
-                    alignment_token,
-                    start_step,
-                    count_in_steps,
-                    began: std::time::Instant::now(),
-                });
-                self.hint = format!("Grabando desde: {source} (● o ■ para terminar)");
-                if let Some(warning) = buffer_warning {
-                    self.notice = Some(warning);
+        // Bajo ASIO, el flujo persistente de `self.monitor_input` (ver `asio_shared_input`) sirve
+        // para todas las tomas de la sesión: abrir uno nuevo aquí recrearía los búferes de golpe y
+        // silenciaría la salida que ya está sonando. Bajo WASAPI cada toma abre el suyo, como
+        // siempre (`owned`, guardado luego en el propio `AudioTake`).
+        let mut owned = None;
+        let opened: Result<&input::Recorder, String> = if shared {
+            if self.monitor_input.is_none() {
+                match input::Recorder::start_with_monitor(self.monitor_feed.clone(), true) {
+                    Ok(r) => self.monitor_input = Some(r),
+                    Err(e) => {
+                        self.hint = format!("No se pudo grabar: {e}");
+                        return;
+                    }
                 }
             }
-            Err(e) => self.hint = format!("No se pudo grabar: {e}"),
+            Ok(self.monitor_input.as_ref().unwrap())
+        } else {
+            match input::Recorder::start_with_monitor(self.monitor_feed.clone(), true) {
+                Ok(r) => Ok(owned.insert(r)),
+                Err(e) => Err(e),
+            }
+        };
+        // Todo lo que hace falta de `recorder` (prestado de `self.monitor_input` en modo
+        // compartido) se saca aquí, antes de cualquier llamada que pida `&mut self` entero: la
+        // referencia no puede seguir viva hasta `self.sync_audio()` de más abajo.
+        let (channels, device_name, buffer_warning) = match opened {
+            Ok(recorder) => {
+                if shared {
+                    recorder.begin_take();
+                }
+                (recorder.channels, recorder.device_name.clone(), recorder.buffer_warning.clone())
+            }
+            Err(e) => {
+                self.hint = format!("No se pudo grabar: {e}");
+                return;
+            }
+        };
+        {
+            let mut routes: Vec<input::RecordingRoute> = self
+                .project
+                .mixer_tracks
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter_map(|(m, t)| {
+                    t.record_input.map(|left| input::RecordingRoute {
+                        mixer_track: m,
+                        left: left as usize,
+                        right: t.record_stereo.then_some(left as usize + 1),
+                    })
+                })
+                .collect();
+            if routes.is_empty() {
+                routes.push(input::RecordingRoute {
+                    mixer_track: self.project.selected_mixer_track,
+                    left: 0,
+                    right: (channels > 1).then_some(1),
+                });
+            }
+            let validation = owned
+                .as_ref()
+                .or(self.monitor_input.as_ref())
+                .expect("se acaba de abrir/reutilizar un flujo de entrada")
+                .validate_routes(&routes);
+            if let Err(error) = validation {
+                self.hint = error;
+                return;
+            }
+            let playing = self
+                .audio
+                .telemetry
+                .is_playing
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let was_pattern = self.project.loop_mode == LoopMode::Pattern;
+            let start_step = if !was_pattern {
+                self.audio.telemetry.playhead_step()
+            } else {
+                0.0
+            };
+            self.project.loop_mode = LoopMode::Song;
+            self.sync_audio();
+            self.audio.send(AudioCommand::SetRecording(true));
+            // en modo Patrón el cabezal es local al patrón: hay que llevarlo al inicio de la canción
+            if !playing || was_pattern {
+                self.audio.send(AudioCommand::SeekStep(start_step));
+            }
+            let settings = audio_settings::Settings::load();
+            self.audio.send(AudioCommand::ClickWhileRecording(settings.record_click));
+            let count_in_steps = if settings.count_in_disabled {
+                0.0
+            } else {
+                self.project.steps_per_bar() * if settings.count_in_two_bars { 2.0 } else { 1.0 }
+            };
+            if count_in_steps > 0.0 {
+                self.audio.send(AudioCommand::SeekStep(start_step));
+                self.audio.send(AudioCommand::CountIn(count_in_steps as f64));
+            } else {
+                self.audio.send(AudioCommand::Play);
+            }
+            let alignment_token = if settings.disable_recording_alignment {
+                None
+            } else {
+                let token = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                *self.audio.telemetry.recording_marker.lock() = None;
+                self.audio.send(AudioCommand::MarkRecording(token));
+                Some(token)
+            };
+            self.recorder = Some(AudioTake {
+                recorder: owned,
+                routes,
+                offset_ms: settings.recording_offset_ms,
+                alignment_token,
+                start_step,
+                count_in_steps,
+                began: std::time::Instant::now(),
+            });
+            self.hint = format!("Grabando desde: {device_name} (● o ■ para terminar)");
+            if let Some(warning) = buffer_warning {
+                self.notice = Some(warning);
+            }
         }
     }
 
@@ -1117,10 +1182,13 @@ impl FlRustStudioApp {
         self.audio.send(AudioCommand::SetRecording(false));
         self.audio.send(AudioCommand::Pause);
         let marker = *self.audio.telemetry.recording_marker.lock();
+        // `take.recorder` es `None` cuando esta toma usó el flujo persistente de
+        // `self.monitor_input` en vez de abrir uno propio (ver `asio_shared_input`).
+        let active_recorder = take.recorder.as_ref().or(self.monitor_input.as_ref());
         let aligned = take
             .alignment_token
             .and_then(|token| marker.filter(|m| m.token == token))
-            .zip(take.recorder.first_capture_time());
+            .zip(active_recorder.and_then(|r| r.first_capture_time()));
         let start = match aligned {
             Some((marker, capture)) => {
                 let delta = alignment_delta_seconds(capture, marker.playback);
@@ -1138,10 +1206,30 @@ impl FlRustStudioApp {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let (buffers, dropped) = match take
-            .recorder
-            .finish_tracks(format!("Grabacion_{stamp}"), &take.routes)
-        {
+        let name = format!("Grabacion_{stamp}");
+        let result = match take.recorder {
+            Some(owned) => owned.finish_tracks(name, &take.routes),
+            None => {
+                // Flujo persistente (ver arriba): sacar las muestras sin cerrarlo, para la
+                // siguiente toma de la sesión.
+                let rec = self
+                    .monitor_input
+                    .as_ref()
+                    .expect("toma compartida sin flujo persistente de entrada");
+                rec.validate_routes(&take.routes).and_then(|()| {
+                    let (captured, dropped) = rec.end_take();
+                    input::samples_to_tracks(
+                        captured,
+                        dropped,
+                        rec.sample_rate,
+                        rec.channels,
+                        name,
+                        &take.routes,
+                    )
+                })
+            }
+        };
+        let (buffers, dropped) = match result {
             Ok(result) => result,
             Err(e) => {
                 self.hint = format!("Error al grabar: {e}");
@@ -1183,6 +1271,16 @@ impl FlRustStudioApp {
         if !errors.is_empty() {
             self.notice = Some(errors.join("\n"));
         }
+    }
+
+    /// El flujo de entrada que hay que leer ahora mismo (nivel, forma de onda, xruns...): el de
+    /// la toma en curso si tiene uno propio, si no el persistente de `self.monitor_input` (toma
+    /// compartida bajo ASIO, o monitorización sin grabar — ver `asio_shared_input`).
+    fn active_recorder(&self) -> Option<&input::Recorder> {
+        self.recorder
+            .as_ref()
+            .and_then(|t| t.recorder.as_ref())
+            .or(self.monitor_input.as_ref())
     }
 
     fn open_project(&mut self, path: &std::path::Path, keep_path: bool) -> bool {
@@ -1965,24 +2063,10 @@ impl eframe::App for FlRustStudioApp {
         #[cfg(debug_assertions)]
         debug_screenshot_step(ctx, self);
         self.handle_auto_close(ctx);
+        let dropped_samples = self.active_recorder().map(|r| r.dropped_now()).unwrap_or(0);
+        let input_sample_rate = self.active_recorder().map(|r| r.sample_rate);
+        let input_xruns = self.active_recorder().map(|r| r.xruns_now()).unwrap_or(0);
         if let Some(dialog) = &mut self.audio_settings {
-            let dropped_samples = self
-                .recorder
-                .as_ref()
-                .map(|t| t.recorder.dropped_now())
-                .or_else(|| self.monitor_input.as_ref().map(|r| r.dropped_now()))
-                .unwrap_or(0);
-            let input_sample_rate = self
-                .recorder
-                .as_ref()
-                .map(|t| t.recorder.sample_rate)
-                .or_else(|| self.monitor_input.as_ref().map(|r| r.sample_rate));
-            let input_xruns = self
-                .recorder
-                .as_ref()
-                .map(|t| t.recorder.xruns_now())
-                .or_else(|| self.monitor_input.as_ref().map(|r| r.xruns_now()))
-                .unwrap_or(0);
             let live = audio_settings::LiveTelemetry {
                 output_buffer_frames: self
                     .audio
@@ -2165,12 +2249,12 @@ impl eframe::App for FlRustStudioApp {
             self.finish_audio_take();
         }
 
-        let level = self
+        let level = self.active_recorder().map(|r| r.level());
+        let preview = self
             .recorder
             .as_ref()
-            .map(|t| t.recorder.level())
-            .or_else(|| self.monitor_input.as_ref().map(|i| i.level()));
-        let preview = self.recorder.as_ref().map(|t| (t.start_step, t.recorder.peaks(), t.recorder.sample_rate));
+            .zip(self.active_recorder())
+            .map(|(t, r)| (t.start_step, r.peaks(), r.sample_rate));
         ctx.data_mut(|d| match preview {
             Some(v) => d.insert_temp(egui::Id::new("rec_preview"), v),
             None => d.remove::<(f32, std::sync::Arc<parking_lot::Mutex<Vec<f32>>>, u32)>(egui::Id::new("rec_preview")),

@@ -602,7 +602,7 @@ fn virtual_app_monitor_record_transition_preserves_takes_and_releases_the_input(
     std::thread::sleep(std::time::Duration::from_millis(450));
     let take = app.recorder.as_ref().unwrap();
     assert!(
-        take.recorder.first_capture_time().is_some(),
+        take.recorder.as_ref().unwrap().first_capture_time().is_some(),
         "el controlador debe comunicar el instante de captura"
     );
     let marker = *app.audio.telemetry.recording_marker.lock();

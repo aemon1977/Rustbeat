@@ -584,6 +584,33 @@ fn recorder_hardware_path() {
     assert!((hz - 440.0).abs() < 15.0, "no es el tono de prueba");
 }
 
+/// Dos tomas seguidas sobre el MISMO flujo ya abierto, sin cerrarlo entre medias: el modo que usa
+/// Rustbeat bajo ASIO (ver `asio_shared_input` en main.rs) para no tener que recrear los búferes
+/// de entrada+salida del driver en cada grabación. Prueba que `begin_take`/`end_take` producen
+/// audio real e independiente en cada toma, no solo que la lógica de reinicio no entre en pánico.
+#[test]
+#[ignore]
+fn recorder_reused_across_two_takes_without_closing_the_stream() {
+    assert!(
+        std::env::var("PIPEWIRE_NODE").is_ok(),
+        "define PIPEWIRE_NODE"
+    );
+    let rec = crate::input::Recorder::start().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (first, _dropped) = rec.end_take();
+    assert!(energy(&first) > 0.02, "primera toma: silencio");
+
+    // Reutiliza el mismo `Recorder`/flujo para una segunda toma, sin volver a abrirlo.
+    rec.begin_take();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (second, _dropped) = rec.end_take();
+    assert!(energy(&second) > 0.02, "segunda toma: silencio");
+    assert!(
+        rec.first_capture_time().is_some(),
+        "la segunda toma también debe marcar su propio instante de captura"
+    );
+}
+
 #[test]
 fn param_eq_audio_matches_drawn_curve() {
     use crate::eq::{BandKind, ParamEqDsp, default_bands, magnitude_db};

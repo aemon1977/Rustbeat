@@ -280,9 +280,28 @@ struct CaptureBlock {
     samples: Vec<f32>,
 }
 
+/// Estado de la toma en curso, compartido entre el hilo recolector y `begin_take`/`end_take`.
+/// Separado de los campos del propio `Recorder` porque este estado se reinicia en cada toma,
+/// mientras que el flujo de audio de debajo (bajo ASIO) se queda abierto entre tomas: ver
+/// `Recorder::begin_take`.
+#[derive(Default)]
+struct TakeState {
+    active: bool,
+    /// `block.start_frame` (absoluto desde que se abrió el flujo) del primer bloque de esta
+    /// toma: todo lo que se guarda en `captured` se mide relativo a este punto.
+    start_frame: Option<usize>,
+    captured: Vec<f32>,
+    dropped_baseline: u64,
+    total_baseline: u64,
+}
+
 pub struct Recorder {
     _stream: cpal::Stream,
-    collector: std::thread::JoinHandle<Vec<f32>>,
+    collector: std::thread::JoinHandle<()>,
+    take: std::sync::Arc<parking_lot::Mutex<TakeState>>,
+    /// Cursor (absoluto desde que se abrió el flujo) de referencia para la próxima marca de
+    /// tiempo de `first_capture`: ver `begin_take`.
+    take_base: std::sync::Arc<std::sync::atomic::AtomicU64>,
     first_capture: std::sync::Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     /// Pico (bits de f32) del último bloque capturado, para el medidor de la barra superior
     level: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -302,9 +321,14 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Muestras descartadas por desbordamiento hasta ahora, mientras la toma sigue en curso
+    /// Muestras descartadas por desbordamiento hasta ahora, mientras la toma sigue en curso.
+    /// Relativo a cuándo empezó esta toma (`begin_take`), no al flujo entero: en un flujo
+    /// reutilizado (ver `begin_take`) ya habría desbordamientos de tomas anteriores.
     pub fn dropped_now(&self) -> u64 {
-        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+        let baseline = self.take.lock().dropped_baseline;
+        self.dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(baseline)
     }
 
     /// Xruns reales del driver de entrada hasta ahora (ver el campo `xruns`)
@@ -359,6 +383,7 @@ impl Recorder {
         let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let xruns = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let first_capture = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let take_base = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         // Función en vez de cerrarla sobre `tx`/`free`: si el búfer pedido no arranca de
         // verdad (el chequeo de rangos admitidos no lo detectó antes), hace falta reintentar
         // con el tamaño por defecto, y eso exige volver a llamar con las mismas colas.
@@ -369,51 +394,51 @@ impl Recorder {
             match format {
                 SampleFormat::F32 => input_stream::<f32>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::F64 => input_stream::<f64>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::I8 => input_stream::<i8>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::I16 => input_stream::<i16>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::I24 => input_stream::<cpal::I24>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::I32 => input_stream::<i32>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::I64 => input_stream::<i64>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::U8 => input_stream::<u8>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::U16 => input_stream::<u16>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::U24 => input_stream::<cpal::U24>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::U32 => input_stream::<u32>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 SampleFormat::U64 => input_stream::<u64>(
                     &device, config, tx, free, dropped.clone(), total.clone(), xruns.clone(), monitor.clone(),
-                    capture, first_capture.clone(),
+                    capture, first_capture.clone(), take_base.clone(),
                 ),
                 other => Err(format!("Formato de entrada no compatible: {other}")),
             }
@@ -434,36 +459,48 @@ impl Recorder {
         let level_writer = level.clone();
         let peaks = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<f32>::new()));
         let peaks_writer = peaks.clone();
+        let take = std::sync::Arc::new(parking_lot::Mutex::new(TakeState::default()));
+        let take_w = take.clone();
         let collector = std::thread::spawn(move || {
-            let mut captured = Vec::new();
             while let Ok(block) = blocks.recv() {
                 let peak = block.samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 level_writer.store(peak.to_bits(), std::sync::atomic::Ordering::Relaxed);
-                {
-                    let mut out = peaks_writer.lock();
-                    for (n, frame) in block.samples.chunks(channels).enumerate() {
-                        let bucket = (block.start_frame + n) / PEAK_FRAMES;
-                        if out.len() <= bucket {
-                            out.resize(bucket + 1, 0.0);
+                let mut state = take_w.lock();
+                if state.active {
+                    // Todo lo relativo a esta toma (forma de onda y muestras guardadas) se mide
+                    // desde su propio primer bloque, no desde que se abrió el flujo: bajo ASIO
+                    // (ver `begin_take`) el flujo se queda abierto entre tomas, y `block.start_frame`
+                    // sigue creciendo mientras tanto.
+                    let start_frame = *state.start_frame.get_or_insert(block.start_frame);
+                    let rel_start = block.start_frame - start_frame;
+                    {
+                        let mut out = peaks_writer.lock();
+                        for (n, frame) in block.samples.chunks(channels).enumerate() {
+                            let bucket = (rel_start + n) / PEAK_FRAMES;
+                            if out.len() <= bucket {
+                                out.resize(bucket + 1, 0.0);
+                            }
+                            let v = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                            out[bucket] = out[bucket].max(v);
                         }
-                        let v = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-                        out[bucket] = out[bucket].max(v);
                     }
+                    // Si la máquina se saturó, conserva el tiempo de la toma rellenando el hueco.
+                    let expected = rel_start * channels;
+                    if state.captured.len() < expected {
+                        state.captured.resize(expected, 0.0);
+                    }
+                    state.captured.extend_from_slice(&block.samples);
                 }
-                // Si la máquina se saturó, conserva el tiempo de la toma rellenando el hueco.
-                let expected = block.start_frame * channels;
-                if captured.len() < expected {
-                    captured.resize(expected, 0.0);
-                }
-                captured.extend_from_slice(&block.samples);
+                drop(state);
                 let _ = free_tx.try_send(block.samples);
             }
-            captured
         });
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self {
+        let recorder = Self {
             _stream: stream,
             collector,
+            take,
+            take_base,
             first_capture,
             level,
             peaks,
@@ -474,7 +511,56 @@ impl Recorder {
             channels,
             device_name,
             buffer_warning,
-        })
+        };
+        // Recién abierto ya está listo para acumular una primera toma (igual que siempre, antes
+        // de que `begin_take` existiera): quien reutilice este mismo flujo para una toma
+        // siguiente (ver `begin_take`) ya llama de nuevo a `begin_take` por su cuenta.
+        if capture {
+            recorder.begin_take();
+        }
+        Ok(recorder)
+    }
+
+    /// Empieza (o reinicia) una toma sobre este flujo ya abierto, sin tocarlo: bajo ASIO, cerrar
+    /// y volver a abrir la entrada mientras la salida ya está sonando obliga al driver a recrear
+    /// TODOS los búferes (entrada y salida juntos, el proceso solo puede tener una sesión ASIO), y
+    /// eso deja inválidos los que la salida ya estaba usando — el clic de cuenta atrás deja de
+    /// sonar y la grabación se corta sola. Por eso, bajo ASIO, el mismo `Recorder` se reutiliza
+    /// para todas las tomas de la sesión (ver `start_audio_take`/`finish_audio_take` en main.rs) en
+    /// vez de abrir uno nuevo cada vez: solo se reinicia este estado, nunca el flujo de audio.
+    pub fn begin_take(&self) {
+        let mut state = self.take.lock();
+        state.active = true;
+        state.start_frame = None;
+        state.captured.clear();
+        let now = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        state.total_baseline = now;
+        state.dropped_baseline = self.dropped.load(std::sync::atomic::Ordering::Relaxed);
+        drop(state);
+        // Base para la próxima marca de `first_capture`, igual de relativa a esta toma: en el
+        // flujo recién creado (toma siempre primera) coincide con 0, así que esto no cambia nada
+        // frente al comportamiento de antes. En un flujo reutilizado (ver el comentario de arriba),
+        // mantiene la alineación correcta en vez de intentar recuperar un instante de hace minutos.
+        self.take_base.store(now, std::sync::atomic::Ordering::Relaxed);
+        *self.first_capture.lock() = None;
+        self.peaks.lock().clear();
+        self.level.store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Termina la toma empezada con `begin_take` y devuelve sus muestras, sin cerrar el flujo
+    /// (ver `begin_take`). Las muestras están relativas al primer bloque de la toma; el hueco
+    /// final hasta el último bloque recibido se rellena con silencio, igual que antes hacía
+    /// `finish_tracks` con el total absoluto del flujo.
+    pub fn end_take(&self) -> (Vec<f32>, u64) {
+        let mut state = self.take.lock();
+        state.active = false;
+        let frames = (self.total.load(std::sync::atomic::Ordering::Relaxed))
+            .saturating_sub(state.total_baseline) as usize;
+        let dropped = (self.dropped.load(std::sync::atomic::Ordering::Relaxed))
+            .saturating_sub(state.dropped_baseline);
+        let mut captured = std::mem::take(&mut state.captured);
+        captured.resize(frames * self.channels, 0.0);
+        (captured, dropped)
     }
 
     pub fn peaks(&self) -> std::sync::Arc<parking_lot::Mutex<Vec<f32>>> {
@@ -518,27 +604,36 @@ impl Recorder {
         routes: &[RecordingRoute],
     ) -> Result<(Vec<(usize, SampleBuffer)>, u64), String> {
         self.validate_routes(routes)?;
+        let (captured, dropped) = self.end_take();
         let Self {
             _stream,
             collector,
-            dropped,
-            total,
             sample_rate,
             channels,
             ..
         } = self;
         drop(_stream);
-        let mut captured = collector
-            .join()
-            .map_err(|_| "El hilo de grabación terminó inesperadamente".to_string())?;
-        let frames = total.load(std::sync::atomic::Ordering::Relaxed) as usize;
-        captured.resize(frames * channels, 0.0);
-        if captured.is_empty() {
-            return Err("No se ha recibido audio de la entrada".into());
-        }
-        let tracks = split_recording(&captured, channels, sample_rate, &name, routes)?;
-        Ok((tracks, dropped.load(std::sync::atomic::Ordering::Relaxed)))
+        let _ = collector.join();
+        samples_to_tracks(captured, dropped, sample_rate, channels, name, routes)
     }
+}
+
+/// Convierte las muestras en bruto de una toma (de `Recorder::finish_tracks` o de
+/// `Recorder::end_take` tras una toma persistente) en pistas, con la misma validación de "no hay
+/// audio" que antes vivía dentro de `finish_tracks`.
+pub fn samples_to_tracks(
+    captured: Vec<f32>,
+    dropped: u64,
+    sample_rate: u32,
+    channels: usize,
+    name: String,
+    routes: &[RecordingRoute],
+) -> Result<(Vec<(usize, SampleBuffer)>, u64), String> {
+    if captured.is_empty() {
+        return Err("No se ha recibido audio de la entrada".into());
+    }
+    let tracks = split_recording(&captured, channels, sample_rate, &name, routes)?;
+    Ok((tracks, dropped))
 }
 
 pub fn split_recording(
@@ -602,6 +697,7 @@ fn input_stream<T>(
     monitor: Option<crate::monitor::MonitorSend>,
     capture: bool,
     first_capture: std::sync::Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    take_base: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample,
@@ -610,20 +706,28 @@ where
     let channels = config.channels as usize;
     let input_rate = config.sample_rate;
     let mut cursor = 0usize;
-    let mut stamped = false;
     device
         .build_input_stream(
             config,
             move |data: &[T], info: &cpal::InputCallbackInfo| {
-                if capture && !stamped && !data.is_empty() {
-                    let stamp = info.timestamp();
-                    if let Some(delay) = stamp.callback.checked_duration_since(stamp.capture) {
-                        if let Some(time) =
-                            capture_instant(std::time::Instant::now(), delay, cursor, input_rate)
-                        {
-                            if let Some(mut slot) = first_capture.try_lock() {
-                                *slot = Some(time);
-                                stamped = true;
+                if capture && !data.is_empty() {
+                    if let Some(mut slot) = first_capture.try_lock() {
+                        // `slot.is_none()` en vez de un `bool` capturado aparte: así `begin_take`
+                        // (que pone `first_capture` a `None` desde otro hilo) hace que la próxima
+                        // toma se vuelva a marcar sola, sin tener que tocar este cierre.
+                        if slot.is_none() {
+                            let stamp = info.timestamp();
+                            if let Some(delay) = stamp.callback.checked_duration_since(stamp.capture) {
+                                let base = take_base.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                                let rel_cursor = cursor.saturating_sub(base);
+                                if let Some(time) = capture_instant(
+                                    std::time::Instant::now(),
+                                    delay,
+                                    rel_cursor,
+                                    input_rate,
+                                ) {
+                                    *slot = Some(time);
+                                }
                             }
                         }
                     }

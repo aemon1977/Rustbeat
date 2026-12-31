@@ -57,6 +57,7 @@ paplay --device="$virtual_name" "$virtual_dir/tone.wav" &
 player_pid=$!
 export ALSA_CONFIG_PATH="$virtual_dir/alsa.conf" XDG_CONFIG_HOME="$virtual_dir/config" PIPEWIRE_NODE="$virtual_name.monitor" FLRS_VIRTUAL_INPUT=1
 cargo test --quiet recorder_hardware_path -- --ignored --nocapture --test-threads=1
+cargo test --quiet recorder_reused_across_two_takes_without_closing_the_stream -- --ignored --nocapture --test-threads=1
 cargo test --quiet virtual_input_stream_monitors -- --ignored --nocapture --test-threads=1
 cargo test --quiet virtual_input_stream_honors_the_configured_buffer_size -- --ignored --nocapture --test-threads=1
 
