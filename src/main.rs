@@ -455,6 +455,77 @@ fn asio_probe(mode: String) {
             line!("[E1] driver_crudo tras la prueba: entradas={raw_e} salidas={raw_x}");
         }
 
+        // R: flujo real de grabación. Motor + Play, luego se abre la entrada CON la salida ya
+        // sonando (el caso que de verdad usa el botón Grabar), y se hacen dos tomas seguidas
+        // reutilizando el mismo Recorder (ver el comentario de `Recorder::begin_take`).
+        "r" => {
+            line!("-- R: motor + Play, luego entrada abierta con la salida ya sonando --");
+            let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
+            line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
+            audio.send(audio::AudioCommand::Play);
+            std::thread::sleep(Duration::from_millis(1000));
+            let (raw_e, raw_x) = raw_driver_counts();
+            line!(
+                "[R tras Play, antes de abrir entrada] callbacks={} | driver_crudo: entradas={} salidas={}",
+                audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                raw_e,
+                raw_x
+            );
+
+            let rec = match input::Recorder::start_with_monitor(None, true) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    line!("[R] ERROR al abrir la entrada: {e}");
+                    line!("=== fin de la prueba (modo={mode}), log en {} ===", log_path.display());
+                    return;
+                }
+            };
+            line!("[R] entrada abierta: {} ({} Hz, {} canales)", rec.device_name, rec.sample_rate, rec.channels);
+
+            for i in 0..6 {
+                std::thread::sleep(Duration::from_millis(500));
+                let (raw_e, raw_x) = raw_driver_counts();
+                line!(
+                    "[R toma1 t={}ms] callbacks_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={}",
+                    (i + 1) * 500,
+                    audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                    raw_e,
+                    raw_x,
+                    rec.xruns_now()
+                );
+            }
+            let (captured1, dropped1) = rec.end_take();
+            let peak1 = captured1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            line!(
+                "[R] toma1: frames={} (canales incl.) dropped={} pico={:.5}",
+                captured1.len(),
+                dropped1,
+                peak1
+            );
+
+            rec.begin_take();
+            for i in 0..6 {
+                std::thread::sleep(Duration::from_millis(500));
+                let (raw_e, raw_x) = raw_driver_counts();
+                line!(
+                    "[R toma2 t={}ms] callbacks_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={}",
+                    (i + 1) * 500,
+                    audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                    raw_e,
+                    raw_x,
+                    rec.xruns_now()
+                );
+            }
+            let (captured2, dropped2) = rec.end_take();
+            let peak2 = captured2.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            line!(
+                "[R] toma2: frames={} (canales incl.) dropped={} pico={:.5}",
+                captured2.len(),
+                dropped2,
+                peak2
+            );
+        }
+
         // B: motor completo de Rustbeat (se deja para comparar, ya con los contadores crudos).
         "b" | _ => {
             line!("-- B: motor de Rustbeat (AudioEngineHandle), Play tras 2s --");
