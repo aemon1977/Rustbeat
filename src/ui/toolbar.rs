@@ -632,6 +632,27 @@ pub fn draw_toolbar(
                     *sync_needed = true;
                 }
 
+                // Cuenta atrás antes de grabar: mismo ajuste que el menú contextual del botón
+                // Grabar (clic derecho), pero visible aquí para no tener que buscarlo.
+                let mut count_in_settings = crate::audio_settings::Settings::load();
+                let count_in_on = !count_in_settings.count_in_disabled;
+                let cnt_btn = ui
+                    .add_sized(
+                        [34.0, 28.0],
+                        egui::Button::new(
+                            RichText::new("CNT")
+                                .size(10.0)
+                                .strong()
+                                .color(if count_in_on { Color32::BLACK } else { TEXT_DIM }),
+                        )
+                        .fill(if count_in_on { FL_ORANGE } else { BG_PANEL_DARK }),
+                    )
+                    .on_hover_text("Cuenta atrás antes de grabar: activar / desactivar");
+                if cnt_btn.clicked() {
+                    count_in_settings.count_in_disabled = !count_in_settings.count_in_disabled;
+                    let _ = count_in_settings.save();
+                }
+
                 let kb_btn = ui
                     .add_sized(
                         [38.0, 28.0],
