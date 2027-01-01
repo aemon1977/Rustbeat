@@ -624,6 +624,7 @@ fn asio_probe(mode: String) {
         "w" => {
             #[cfg(windows)]
             {
+                use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
                 line!("-- W: captura del micrófono por WASAPI (sin ASIO) durante 3s --");
                 match cpal::host_from_id(cpal::HostId::Wasapi) {
                     Ok(host) => {
@@ -686,7 +687,6 @@ fn asio_probe(mode: String) {
                                         };
                                         match stream_result {
                                             Ok(stream) => {
-                                                use cpal::traits::StreamTrait;
                                                 if let Err(e) = stream.play() {
                                                     line!("[W] ERROR al arrancar el flujo: {e}");
                                                 } else {
