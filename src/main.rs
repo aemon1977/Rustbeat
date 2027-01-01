@@ -712,6 +712,66 @@ fn asio_probe(mode: String) {
             dump_captured_wav(&mut |s: &str| line!("{s}"), "m_entrada", &captured, rec.channels, rec.sample_rate);
         }
 
+        // P: igual que M (escucha directa activada), pero además con un patrón de batería real
+        // sonando por el mezclador durante toda la toma (como el proyecto real del usuario, que
+        // tenía un patrón de 4 pistas a 130 BPM reproduciéndose al grabar) — ni R ni M reproducen
+        // el pitido ni el corte a silencio exacto que aparece en la grabación real; la diferencia
+        // que queda por probar es si el pitido solo sale cuando de verdad hay audio del proyecto
+        // mezclándose a la vez que la grabación y la escucha directa.
+        "p" => {
+            line!("-- P: motor + Play + escucha directa activada + patrón de batería real + entrada abierta --");
+            let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
+            line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
+            let (feed, reader) = monitor::bridge();
+            audio.send(audio::AudioCommand::SetMonitor(Some(Box::new(reader))));
+            audio.send(audio::AudioCommand::MonitorAll(true));
+            audio.send(audio::AudioCommand::Play);
+            std::thread::sleep(Duration::from_millis(1000));
+
+            let rec = match input::Recorder::start_with_monitor(Some(feed), true) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    line!("[P] ERROR al abrir la entrada: {e}");
+                    line!("=== fin de la prueba (modo={mode}), log en {} ===", log_path.display());
+                    return;
+                }
+            };
+            line!("[P] entrada abierta: {} ({} Hz, {} canales)", rec.device_name, rec.sample_rate, rec.channels);
+
+            // 130 BPM, negra a 16avos como en el patrón real: ~115ms por golpe.
+            let drums = [
+                model::DrumType::KickPunch,
+                model::DrumType::Clap,
+                model::DrumType::HatClosed,
+                model::DrumType::SnareTrap,
+            ];
+            let mut next_hit = std::time::Instant::now();
+            let start = std::time::Instant::now();
+            let mut i = 0usize;
+            while start.elapsed() < Duration::from_millis(4000) {
+                if std::time::Instant::now() >= next_hit {
+                    audio.send(audio::AudioCommand::PreviewDrum(drums[i % drums.len()]));
+                    i += 1;
+                    next_hit += Duration::from_millis(115);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            line!(
+                "[P] golpes de batería enviados={} | callbacks_salida={} xruns_salida={} | xruns_entrada={} dropped={} cola_monitor={} perdidas_monitor={}",
+                i,
+                audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                audio.telemetry.xruns.load(Ordering::Relaxed),
+                rec.xruns_now(),
+                rec.dropped_now(),
+                audio.telemetry.monitor_queue_frames.load(Ordering::Relaxed),
+                audio.telemetry.monitor_lost_frames.load(Ordering::Relaxed)
+            );
+            let (captured, dropped) = rec.end_take();
+            let peak = captured.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            line!("[P] toma: frames={} (canales incl.) dropped={} pico={:.5}", captured.len(), dropped, peak);
+            dump_captured_wav(&mut |s: &str| line!("{s}"), "p_entrada", &captured, rec.channels, rec.sample_rate);
+        }
+
         "r" => {
             line!("-- R: motor + Play, luego entrada abierta con la salida ya sonando --");
             let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
