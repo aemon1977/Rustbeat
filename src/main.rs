@@ -478,57 +478,49 @@ fn raw_asio_input_dump(line: &mut dyn FnMut(&str)) {
 
     let count = Arc::new(AtomicU64::new(0));
     let count_cb = count.clone();
-    let dumped = Arc::new(Mutex::new(false));
-    let dumped_cb = dumped.clone();
     let streams_for_cb = driver.streams();
     let lines_for_cb: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let lines_cb = lines_for_cb.clone();
+    // Dos volcados en instantes distintos (callback #20 y #80, ~unos 700 ms aparte a 44100 Hz/512
+    // muestras) de AMBOS canales (0 y 1), no solo el 0: si el contenido es idéntico entre los dos
+    // instantes, el búfer está congelado/no se refresca de verdad (bug nuestro al leerlo); si
+    // cambia, el dato sí es "vivo" y el problema está en otro sitio.
+    const DUMP_AT: [u64; 2] = [20, 80];
+    let dumped: Arc<Mutex<[bool; 2]>> = Arc::new(Mutex::new([false, false]));
+    let dumped_cb = dumped.clone();
     driver.add_callback(move |info| {
         let n = count_cb.fetch_add(1, Ordering::Relaxed);
-        // Esperar unas cuantas vueltas a que el flujo se asiente antes de volcar.
-        if n == 20 {
-            let mut already = dumped_cb.lock().unwrap();
-            if !*already {
-                *already = true;
-                if let Ok(streams) = streams_for_cb.lock() {
-                    if let Some(input) = &streams.input {
-                        if let Some(buf_info) = input.buffer_infos.iter().find(|b| b.is_input != 0 && b.channel_num == 0) {
+        let Some(slot) = DUMP_AT.iter().position(|&t| t == n) else { return };
+        let mut flags = dumped_cb.lock().unwrap();
+        if flags[slot] {
+            return;
+        }
+        flags[slot] = true;
+        drop(flags);
+        if let Ok(streams) = streams_for_cb.lock() {
+            if let Some(input) = &streams.input {
+                let mut out = lines_cb.lock().unwrap();
+                for ch in 0..2 {
+                    match input.buffer_infos.iter().find(|b| b.is_input != 0 && b.channel_num == ch) {
+                        Some(buf_info) => {
                             let ptr = buf_info.buffers[info.buffer_index as usize] as *const u8;
-                            let byte_len = (input.buffer_size as usize) * 4; // 4 bytes por palabra, sea cual sea el tipo
+                            let byte_len = (input.buffer_size as usize) * 4;
                             let bytes = unsafe { std::slice::from_raw_parts(ptr, byte_len.min(32 * 4)) };
-                            let mut out = lines_cb.lock().unwrap();
                             out.push(format!(
-                                "[D] buffer_index={} primeras 32 palabras (hex u32 LE): {}",
+                                "[D] cb#{n} canal={ch} buffer_index={} f32 LE: {}",
                                 info.buffer_index,
-                                bytes
-                                    .chunks_exact(4)
-                                    .map(|w| format!("{:08X}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            ));
-                            out.push(format!(
-                                "[D] mismas palabras interpretadas como f32 LE: {}",
                                 bytes
                                     .chunks_exact(4)
                                     .map(|w| format!("{:.5}", f32::from_le_bytes([w[0], w[1], w[2], w[3]])))
                                     .collect::<Vec<_>>()
                                     .join(" ")
                             ));
-                            out.push(format!(
-                                "[D] mismas palabras interpretadas como i32 LE normalizado: {}",
-                                bytes
-                                    .chunks_exact(4)
-                                    .map(|w| format!("{:.5}", i32::from_le_bytes([w[0], w[1], w[2], w[3]]) as f64 / i32::MAX as f64))
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            ));
-                        } else {
-                            lines_cb.lock().unwrap().push("[D] no se encontró el canal 0 de entrada en buffer_infos".into());
                         }
-                    } else {
-                        lines_cb.lock().unwrap().push("[D] streams.input es None en el callback".into());
+                        None => out.push(format!("[D] cb#{n} canal={ch}: no encontrado en buffer_infos")),
                     }
                 }
+            } else {
+                lines_cb.lock().unwrap().push(format!("[D] cb#{n}: streams.input es None en el callback"));
             }
         }
     });
@@ -561,10 +553,10 @@ fn raw_asio_input_dump(line: &mut dyn FnMut(&str)) {
         line(&format!("[D] ERROR al arrancar: {e}"));
         return;
     }
-    line("[D] arrancado, esperando el volcado...");
-    for _ in 0..10 {
+    line("[D] arrancado, esperando los dos volcados...");
+    for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(300));
-        if *dumped.lock().unwrap() {
+        if dumped.lock().unwrap().iter().all(|&d| d) {
             break;
         }
     }
