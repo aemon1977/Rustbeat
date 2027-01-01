@@ -631,7 +631,8 @@ fn asio_probe(mode: String) {
                         let mut chosen = None;
                         if let Ok(devices) = host.input_devices() {
                             for d in devices {
-                                if let Ok(name) = d.name() {
+                                if let Ok(desc) = d.description() {
+                                    let name = desc.name().to_string();
                                     line!("[W] dispositivo de entrada WASAPI visto: {name}");
                                     if chosen.is_none()
                                         && (name.to_lowercase().contains("g435")
@@ -646,47 +647,52 @@ fn asio_probe(mode: String) {
                         match device {
                             None => line!("[W] ERROR: no hay ningún dispositivo de entrada WASAPI"),
                             Some(device) => {
-                                let name = device.name().unwrap_or_else(|_| "?".into());
+                                let name = device
+                                    .description()
+                                    .map(|d| d.name().to_string())
+                                    .unwrap_or_else(|_| "?".into());
                                 match device.default_input_config() {
                                     Ok(supported) => {
                                         line!(
                                             "[W] usando: {name} ({} Hz, {:?}, {} canales)",
-                                            supported.sample_rate().0,
+                                            supported.sample_rate(),
                                             supported.sample_format(),
                                             supported.channels()
                                         );
                                         let channels = supported.channels() as usize;
-                                        let sample_rate = supported.sample_rate().0;
-                                        let config: cpal::StreamConfig = supported.clone().into();
+                                        let sample_rate = supported.sample_rate();
+                                        let format = supported.sample_format();
+                                        let config: cpal::StreamConfig = supported.into();
                                         let captured: std::sync::Arc<std::sync::Mutex<Vec<f32>>> =
                                             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                                         let captured_cb = captured.clone();
                                         let err_fn = |e| eprintln!("[W] error de flujo: {e}");
-                                        let stream_result = match supported.sample_format() {
-                                            cpal::SampleFormat::F32 => device.build_input_stream(
-                                                &config,
+                                        let stream_result = match format {
+                                            cpal::SampleFormat::F32 => Some(device.build_input_stream(
+                                                config,
                                                 move |data: &[f32], _| {
                                                     captured_cb.lock().unwrap().extend_from_slice(data);
                                                 },
                                                 err_fn,
                                                 None,
-                                            ),
-                                            cpal::SampleFormat::I16 => device.build_input_stream(
-                                                &config,
+                                            )),
+                                            cpal::SampleFormat::I16 => Some(device.build_input_stream(
+                                                config,
                                                 move |data: &[i16], _| {
                                                     let mut c = captured_cb.lock().unwrap();
                                                     c.extend(data.iter().map(|s| *s as f32 / 32768.0));
                                                 },
                                                 err_fn,
                                                 None,
-                                            ),
+                                            )),
                                             other => {
                                                 line!("[W] ERROR: formato no manejado por la sonda: {other:?}");
-                                                Err(cpal::BuildStreamError::StreamConfigNotSupported)
+                                                None
                                             }
                                         };
                                         match stream_result {
-                                            Ok(stream) => {
+                                            None => {}
+                                            Some(Ok(stream)) => {
                                                 if let Err(e) = stream.play() {
                                                     line!("[W] ERROR al arrancar el flujo: {e}");
                                                 } else {
@@ -702,7 +708,7 @@ fn asio_probe(mode: String) {
                                                     dump_captured_wav(&mut |s: &str| line!("{s}"), "w_wasapi", &data, channels, sample_rate);
                                                 }
                                             }
-                                            Err(e) => line!("[W] ERROR al construir el flujo: {e}"),
+                                            Some(Err(e)) => line!("[W] ERROR al construir el flujo: {e}"),
                                         }
                                     }
                                     Err(e) => line!("[W] ERROR default_input_config: {e}"),
