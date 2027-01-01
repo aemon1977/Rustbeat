@@ -674,20 +674,19 @@ fn validate_buffer(
     Ok(())
 }
 
+/// Un nombre de dispositivo guardado es específico del host (ASIO/WASAPI): tras cambiar de host
+/// (p. ej. al tocar "Usar ASIO") el nombre recordado puede dejar de existir. Igual que al abrir
+/// de verdad el audio (`AudioEngineHandle::start`, `Recorder::start_with_monitor`), eso cae a la
+/// predeterminada en vez de bloquear el guardado: negarse a guardar por un nombre obsoleto de un
+/// host que ya no se usa impediría guardar cualquier otro ajuste (p. ej. monitorizar la entrada).
 fn validate(settings: &Settings) -> Result<(), String> {
     let host = preferred_host(settings);
-    let output = if let Some(name) = &settings.output_device {
-        find_device(false, name, settings)
-    } else {
-        host.default_output_device()
+    let output = match &settings.output_device {
+        Some(name) => find_device(false, name, settings).or_else(|| host.default_output_device()),
+        None => host.default_output_device(),
     }
-    .ok_or("No está disponible la salida seleccionada")?;
+    .ok_or("No hay ninguna salida de audio disponible")?;
     output_config(&output, settings)?;
-    if let Some(name) = &settings.input_device {
-        if find_device(true, name, settings).is_none() {
-            return Err(format!("No está disponible la entrada: {name}"));
-        }
-    }
     Ok(())
 }
 

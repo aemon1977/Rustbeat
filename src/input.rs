@@ -347,13 +347,20 @@ impl Recorder {
     ) -> Result<Self, String> {
         let settings = crate::audio_settings::Settings::load();
         let host = crate::audio_settings::preferred_host(&settings);
-        let device = if let Some(name) = &settings.input_device {
-            crate::audio_settings::find_device(true, name, &settings)
-                .ok_or_else(|| format!("La entrada seleccionada no está disponible: {name}"))?
-        } else {
-            host.default_input_device()
-                .ok_or("No hay ninguna entrada de audio")?
-        };
+        // Un nombre de dispositivo guardado es específico del host (ASIO/WASAPI): si se cambia de
+        // host (p. ej. al desactivar "Usar ASIO") el nombre recordado deja de existir y hay que
+        // caer a la entrada predeterminada en vez de negarse a grabar.
+        let mut device_warning = None;
+        let device = match &settings.input_device {
+            Some(name) => crate::audio_settings::find_device(true, name, &settings).or_else(|| {
+                device_warning = Some(format!(
+                    "La entrada elegida ({name}) no está disponible con el driver actual; se usa la predeterminada."
+                ));
+                host.default_input_device()
+            }),
+            None => host.default_input_device(),
+        }
+        .ok_or("No hay ninguna entrada de audio")?;
         let device_name = device
             .description()
             .map(|d| spanish_device_name(d.name()))
@@ -496,6 +503,11 @@ impl Recorder {
             }
         });
         stream.play().map_err(|e| e.to_string())?;
+        let buffer_warning = match (device_warning, buffer_warning) {
+            (Some(d), Some(b)) => Some(format!("{d} {b}")),
+            (Some(d), None) => Some(d),
+            (None, b) => b,
+        };
         let recorder = Self {
             _stream: stream,
             collector,

@@ -2610,10 +2610,13 @@ impl AudioEngineHandle {
         let running = Arc::new(AtomicBool::new(true));
         let settings = crate::audio_settings::Settings::load();
         let host = crate::audio_settings::preferred_host(&settings);
-        let device = if let Some(name) = &settings.output_device {
-            crate::audio_settings::find_device(false, name, &settings)
-        } else {
-            host.default_output_device()
+        // Un nombre de dispositivo guardado es específico del host (ASIO/WASAPI): si se cambia de
+        // host (p. ej. al desactivar "Usar ASIO") el nombre recordado deja de existir y hay que
+        // caer a la salida predeterminada en vez de negarse a arrancar el audio.
+        let device = match &settings.output_device {
+            Some(name) => crate::audio_settings::find_device(false, name, &settings)
+                .or_else(|| host.default_output_device()),
+            None => host.default_output_device(),
         };
 
         let mut startup_error =
