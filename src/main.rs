@@ -103,6 +103,15 @@ struct FlRustStudioApp {
     dropped_project: Option<std::path::PathBuf>,
     session: u64,
     export_dialog: Option<export::Options>,
+    /// Ruta elegida en el diálogo nativo «Guardar», antes de abrir las opciones de exportación
+    /// (como en FL Studio: primero el nombre de archivo, luego «Renderizando a <nombre>»). Su
+    /// extensión se recalcula con el formato elegido en el momento de exportar.
+    export_path: Option<std::path::PathBuf>,
+    /// Estado del checkbox «Ver archivos al finalizar» del diálogo de exportar.
+    export_reveal: bool,
+    /// Carpeta a abrir cuando la exportación en curso termine bien, si `export_reveal` estaba
+    /// marcado al darle a Exportar.
+    export_reveal_path: Option<std::path::PathBuf>,
     /// Último .flp importado al que le faltan audios
     flp_missing: Option<std::path::PathBuf>,
     /// Aviso que el usuario debe cerrar
@@ -405,6 +414,9 @@ impl FlRustStudioApp {
             dropped_project: None,
             session: unix_seconds(),
             export_dialog: None,
+            export_path: None,
+            export_reveal: false,
+            export_reveal_path: None,
             export_job: None,
             freeze_job: None,
             plugins: Default::default(),
@@ -1625,6 +1637,9 @@ use egui::{Key, Modifiers};
             resampling_quality: audio_settings::Settings::load().resampling_quality,
             master: false,
             playlist_split: None,
+            mp3_bitrate_kbps: 192,
+            ogg_bitrate_kbps: 192,
+            flac_compression: 5, mono: false,
         }
     }
 
@@ -1635,6 +1650,18 @@ use egui::{Key, Modifiers};
             self.hint = self.license_message.clone();
             return;
         }
+        // Como en FL Studio: primero el nombre de archivo (diálogo «Guardar»), luego las
+        // opciones de render con ese nombre en el título. La extensión se vuelve a ajustar al
+        // exportar por si se cambia de formato dentro del diálogo.
+        let extension = options.format.extension();
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.{extension}", export::safe_name(&self.project.name)))
+            .add_filter(options.format.label(), &[extension])
+            .save_file()
+        else {
+            return;
+        };
+        self.export_path = Some(path.with_extension(extension));
         self.export_dialog = Some(options);
     }
 
@@ -1697,8 +1724,16 @@ use egui::{Key, Modifiers};
     fn draw_export(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.export_job {
             if let Ok(result) = job.try_recv() {
+                let ok = result.is_ok();
                 self.hint = result.unwrap_or_else(|e| format!("Error al exportar: {e}"));
                 self.export_job = None;
+                if ok {
+                    if let Some(dir) = self.export_reveal_path.take() {
+                        reveal_in_file_manager(&dir);
+                    }
+                } else {
+                    self.export_reveal_path = None;
+                }
                 if self.live_midi.send_all_notes_off {
                     if let Some(sync) = &self.master_sync {
                         sync.send_all_notes_off();
@@ -1709,27 +1744,161 @@ use egui::{Key, Modifiers};
         let Some(mut options) = self.export_dialog else {
             return;
         };
+        let Some(base_path) = self.export_path.clone() else {
+            self.export_dialog = None;
+            return;
+        };
         let busy = self.export_job.is_some();
-        let (mut start, mut cancel) = (false, false);
+        let (mut start, mut cancel, mut minimize) = (false, false, false);
+        const NOT_IMPLEMENTED: &str = "No implementado todavía en Rustbeat.";
         let modal = egui::Modal::new(egui::Id::new("fl_export")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.heading(match (options.mode, options.playlist_split) {
-                (_, Some(false)) => "Exportar un archivo por pista de la Playlist",
-                (_, Some(true)) => "Exportar un archivo por grupo de pistas de la Playlist",
-                (LoopMode::Song, None) => "Exportar canción",
-                (LoopMode::Pattern, None) => "Exportar patrón",
-            });
+            ui.set_width(420.0);
             ui.horizontal(|ui| {
-                ui.label("Formato:");
-                egui::ComboBox::from_id_salt("export_format")
-                    .selected_text(options.format.label())
-                    .width(210.0)
-                    .show_ui(ui, |ui| {
-                        for format in export::Format::ALL {
-                            ui.selectable_value(&mut options.format, format, format.label());
-                        }
-                    });
+                ui.heading(match (options.mode, options.playlist_split) {
+                    (_, Some(false)) => "Exportar un archivo por pista de la Playlist".to_string(),
+                    (_, Some(true)) => "Exportar un archivo por grupo de pistas de la Playlist".to_string(),
+                    (_, None) => format!(
+                        "Renderizando a {}",
+                        base_path
+                            .with_extension(options.format.extension())
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("✕").on_hover_text("Cerrar sin exportar").clicked() {
+                        cancel = true;
+                    }
+                });
             });
+
+            egui::CollapsingHeader::new(egui::RichText::new("Tipo de proyecto").strong())
+                .id_salt("export_project_type")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Modo:");
+                        ui.add_enabled_ui(options.playlist_split.is_none(), |ui| {
+                            egui::ComboBox::from_id_salt("export_mode")
+                                .selected_text(match options.mode {
+                                    LoopMode::Pattern => "Patrón",
+                                    LoopMode::Song => "Canción",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut options.mode, LoopMode::Pattern, "Patrón");
+                                    ui.selectable_value(&mut options.mode, LoopMode::Song, "Canción");
+                                });
+                        });
+                        ui.label("Cola:");
+                        ui.add_enabled_ui(false, |ui| {
+                            egui::ComboBox::from_id_salt("export_tail")
+                                .selected_text("Dejar el sobrante")
+                                .show_ui(ui, |_| {});
+                        })
+                        .response
+                        .on_disabled_hover_text(format!(
+                            "{NOT_IMPLEMENTED} Rustbeat siempre deja sonar la cola hasta el silencio."
+                        ));
+                    });
+                    let bars = export::estimated_bars(&self.project, options.mode);
+                    let seconds = export::estimated_duration_secs(&self.project, options.mode);
+                    let bytes = export::estimated_bytes(seconds, &options);
+                    ui.label(format!(
+                        "Duración: {bars} compás{}   Tiempo total: {}'{:02}\"   Tamaño: {:.2} MB",
+                        if bars == 1 { "" } else { "es" },
+                        (seconds / 60.0) as u32,
+                        (seconds % 60.0) as u32,
+                        bytes as f64 / 1_000_000.0
+                    )).on_hover_text("Estimado: el tamaño real puede variar según el contenido (sobre todo en FLAC/OGG).");
+                });
+
+            ui.label(egui::RichText::new("Formato de salida").strong());
+            let wav = matches!(options.format, export::Format::Wav16 | export::Format::Wav24 | export::Format::Wav32);
+            let mp3 = options.format == export::Format::Mp3;
+            let ogg = options.format == export::Format::Ogg;
+            let flac = options.format == export::Format::Flac;
+            ui.horizontal(|ui| {
+                if ui.radio(wav, "WAV").clicked() && !wav {
+                    options.format = export::Format::Wav16;
+                }
+                ui.radio_value(&mut options.format, export::Format::Mp3, "MP3");
+                ui.radio_value(&mut options.format, export::Format::Ogg, "OGG");
+                ui.radio_value(&mut options.format, export::Format::Flac, "FLAC");
+                ui.radio_value(&mut options.format, export::Format::M4a, "M4A");
+            });
+            // mismo orden que la rejilla de FL Studio: WAV+canales, MP3+OGG, FLAC
+            ui.columns(2, |col| {
+                col[0].add_enabled_ui(wav, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Bits del WAV:");
+                        egui::ComboBox::from_id_salt("export_wav_bits")
+                            .selected_text(match options.format {
+                                export::Format::Wav24 => "24 bits",
+                                export::Format::Wav32 => "32 bits flotante",
+                                _ => "16 bits",
+                            })
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut options.format, export::Format::Wav16, "16 bits");
+                                ui.selectable_value(&mut options.format, export::Format::Wav24, "24 bits");
+                                ui.selectable_value(&mut options.format, export::Format::Wav32, "32 bits flotante");
+                            });
+                    });
+                });
+                col[1].add_enabled_ui(options.playlist_split.is_none(), |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Canales:");
+                        egui::ComboBox::from_id_salt("export_channels")
+                            .selected_text(if options.mono { "Mono" } else { "Estéreo" })
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut options.mono, false, "Estéreo");
+                                ui.selectable_value(&mut options.mono, true, "Mono");
+                            });
+                    });
+                });
+            });
+            ui.columns(2, |col| {
+                col[0].add_enabled_ui(mp3, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Bits del MP3:");
+                        ui.spacing_mut().slider_width = 150.0;
+                        ui.add(egui::Slider::new(&mut options.mp3_bitrate_kbps, 64..=320).suffix(" kbps"));
+                    });
+                });
+                col[1].add_enabled_ui(ogg, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Bits del OGG:");
+                        ui.spacing_mut().slider_width = 150.0;
+                        ui.add(egui::Slider::new(&mut options.ogg_bitrate_kbps, 64..=320).suffix(" kbps"));
+                    });
+                });
+            });
+            ui.columns(2, |col| {
+                col[0]
+                    .add_enabled_ui(false, |ui| {
+                        ui.vertical(|ui| {
+                            ui.label("Bits del FLAC:");
+                            egui::ComboBox::from_id_salt("export_flac_bits")
+                                .selected_text("16 bits")
+                                .width(150.0)
+                                .show_ui(ui, |_| {});
+                        });
+                    })
+                    .response
+                    .on_disabled_hover_text(NOT_IMPLEMENTED);
+                col[1].add_enabled_ui(flac, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Compresión FLAC:");
+                        ui.spacing_mut().slider_width = 150.0;
+                        ui.add(egui::Slider::new(&mut options.flac_compression, 0..=8));
+                    });
+                });
+            });
+            if options.format == export::Format::M4a {
+                ui.label(egui::RichText::new("Calidad fija: 256 kbps (AAC)").weak());
+            }
             ui.horizontal(|ui| {
                 ui.label("Frecuencia:");
                 for (rate, label) in [(44100, "44,1 kHz"), (48000, "48 kHz"), (96000, "96 kHz")] {
@@ -1743,47 +1912,102 @@ use egui::{Key, Modifiers};
                     });
                 }
             });
-            egui::CollapsingHeader::new(if options.only == 0 {
-                "Inserciones a exportar: todas".to_string()
-            } else {
-                format!("Inserciones a exportar: {}", options.only.count_ones())
-            })
-            .id_salt("export_tracks")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.small_button("Todas").clicked() {
-                        options.only = 0;
+
+            egui::CollapsingHeader::new(egui::RichText::new("Calidad").strong())
+                .id_salt("export_quality")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Remuestreo:");
+                        egui::ComboBox::from_id_salt("export_resampling")
+                            .selected_text(options.resampling_quality.label())
+                            .show_ui(ui, |ui| {
+                                for quality in audio_settings::ResamplingQuality::ALL {
+                                    ui.selectable_value(&mut options.resampling_quality, quality, quality.label());
+                                }
+                            });
+                    });
+                    for (label, mut on) in [
+                        ("Alta calidad de plugins", true),
+                        ("Desactivar polifonía máxima", true),
+                        ("Dithering", false),
+                    ] {
+                        ui.add_enabled(false, egui::Checkbox::new(&mut on, label))
+                            .on_disabled_hover_text(NOT_IMPLEMENTED);
                     }
-                    ui.label("(marca una o varias para exportar solo esas)");
                 });
-                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                    for i in 1..self.project.mixer_shown().min(128) {
-                        let mut on = options.only >> i & 1 == 1;
-                        let name = self.project.mixer_tracks.get(i).map(|t| t.name.as_str()).unwrap_or("");
-                        if ui.checkbox(&mut on, format!("{i}  {name}")).changed() {
-                            options.only ^= 1u128 << i;
+
+            egui::CollapsingHeader::new(egui::RichText::new("Misceláneo").strong())
+                .id_salt("export_misc")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.columns(2, |col| {
+                        for (label, mut on) in [
+                            ("Marcadores de playlist", true),
+                            ("Marcadores de loop", true),
+                            ("Marcadores de nota", false),
+                            ("Información del tempo", false),
+                        ] {
+                            col[0]
+                                .add_enabled(false, egui::Checkbox::new(&mut on, label))
+                                .on_disabled_hover_text(NOT_IMPLEMENTED);
                         }
-                    }
+                        col[1].add_enabled(
+                            options.playlist_split.is_none(),
+                            egui::Checkbox::new(&mut options.stems, "Separar pistas (un archivo por inserción)"),
+                        );
+                        col[1].add_enabled(
+                            options.stems && wav && !options.mono && options.playlist_split.is_none(),
+                            egui::Checkbox::new(&mut options.multichannel, "…en un solo WAV multicanal (un par de canales por inserción)"),
+                        );
+                        col[1]
+                            .add_enabled(false, egui::Checkbox::new(&mut true, "Cortar inicio PDC"))
+                            .on_disabled_hover_text(NOT_IMPLEMENTED);
+                        for label in ["Efectos de inserción", "Efectos máster"] {
+                            col[1]
+                                .add_enabled(false, egui::Checkbox::new(&mut true, label))
+                                .on_disabled_hover_text("Rustbeat siempre incluye los efectos de inserción y máster al exportar.");
+                        }
+                    });
+                    egui::CollapsingHeader::new(if options.only == 0 {
+                        "Inserciones a exportar: todas".to_string()
+                    } else {
+                        format!("Inserciones a exportar: {}", options.only.count_ones())
+                    })
+                    .id_salt("export_tracks")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Todas").clicked() {
+                                options.only = 0;
+                            }
+                            ui.label("(marca una o varias para exportar solo esas)");
+                        });
+                        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                            for i in 1..self.project.mixer_shown().min(128) {
+                                let mut on = options.only >> i & 1 == 1;
+                                let name = self.project.mixer_tracks.get(i).map(|t| t.name.as_str()).unwrap_or("");
+                                if ui.checkbox(&mut on, format!("{i}  {name}")).changed() {
+                                    options.only ^= 1u128 << i;
+                                }
+                            }
+                        });
+                    });
+                    ui.checkbox(
+                        &mut options.master,
+                        "Masterizar (limitador de techo + ajuste de volumen)",
+                    ).on_hover_text("Aproxima el volumen final a un nivel de referencia de streaming y evita que recorte. No sube nada a ningún sitio. Esto es propio de Rustbeat: FL Studio lo hace en su nube, que Rustbeat no usa.");
                 });
-            });
-            ui.add_enabled(
-                options.playlist_split.is_none(),
-                egui::Checkbox::new(&mut options.stems, "Pistas por separado (un archivo por inserción)"),
-            );
-            let wav = matches!(options.format, export::Format::Wav16 | export::Format::Wav24 | export::Format::Wav32);
-            ui.add_enabled(
-                options.stems && wav && options.playlist_split.is_none(),
-                egui::Checkbox::new(&mut options.multichannel, "…en un solo WAV multicanal (un par de canales por inserción)"),
-            );
-            ui.checkbox(
-                &mut options.master,
-                "Masterizar (limitador de techo + ajuste de volumen)",
-            ).on_hover_text("Aproxima el volumen final a un nivel de referencia de streaming y evita que recorte. No sube nada a ningún sitio.");
+
+            ui.add(egui::ProgressBar::new(0.0).animate(busy).text(if busy { "Exportando..." } else { "" }));
+            ui.checkbox(&mut self.export_reveal, "Ver archivos al finalizar");
+            ui.separator();
+
             ui.horizontal(|ui| {
-                start = ui
-                    .add_enabled(!busy, egui::Button::new("Exportar..."))
+                minimize = ui
+                    .add_enabled(!busy, egui::Button::new("Renderizado minimizado"))
+                    .on_hover_text("Exporta y minimiza la ventana mientras tanto.")
                     .clicked();
-                cancel = ui.button("Cancelar").clicked();
+                start = ui.add_enabled(!busy, egui::Button::new("Iniciar")).clicked();
                 if busy {
                     ui.label("Hay una exportación en curso");
                 }
@@ -1792,26 +2016,25 @@ use egui::{Key, Modifiers};
         self.export_dialog = Some(options);
         if cancel || modal.should_close() {
             self.export_dialog = None;
-        } else if start {
+            self.export_path = None;
+        } else if start || minimize {
             self.export_dialog = None;
-            let extension = options.format.extension();
-            let Some(path) = rfd::FileDialog::new()
-                .set_file_name(format!(
-                    "{}.{extension}",
-                    export::safe_name(&self.project.name)
-                ))
-                .add_filter(options.format.label(), &[extension])
-                .save_file()
-            else {
-                return;
-            };
-            let path = path.with_extension(extension);
+            self.export_path = None;
+            let path = base_path.with_extension(options.format.extension());
             files::add_recent_format(&files::config_dir(), &mut self.recent_export_formats, options.format);
             self.plugins.capture_states(&mut self.project);
             let project = self.project.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             self.export_job = Some(rx);
+            self.export_reveal_path = if self.export_reveal {
+                path.parent().map(|p| p.to_path_buf())
+            } else {
+                None
+            };
             self.hint = "Exportando...".into();
+            if minimize {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             std::thread::spawn(move || {
                 let result = match options.playlist_split {
                     Some(by_group) => export::export_playlist_tracks(&project, &path, options, by_group),
@@ -2749,6 +2972,18 @@ impl eframe::App for FlRustStudioApp {
 enum Pending {
     Close,
     Action(ToolbarAction),
+}
+
+/// «Ver archivos al finalizar» del diálogo de exportar: abre la carpeta en el gestor de
+/// archivos del sistema. Sin feedback si falla (no hay dónde mostrarlo ya en ese punto).
+fn reveal_in_file_manager(dir: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let cmd = ("explorer", dir.as_os_str().to_owned());
+    #[cfg(target_os = "macos")]
+    let cmd = ("open", dir.as_os_str().to_owned());
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let cmd = ("xdg-open", dir.as_os_str().to_owned());
+    let _ = std::process::Command::new(cmd.0).arg(cmd.1).spawn();
 }
 
 fn unix_seconds() -> u64 {

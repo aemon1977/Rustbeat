@@ -1261,7 +1261,7 @@ fn exporting_playlist_tracks_separately_writes_one_file_per_used_track() {
         only: 0,
         resampling_quality: Default::default(),
         master: false,
-        playlist_split: Some(false),
+        playlist_split: Some(false), mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false,
     };
     // Con 100 pistas de Playlist por defecto, solo las 2 que de verdad llevan un clip cuentan.
     let written = export_playlist_tracks(&p, &out, options, false).unwrap();
@@ -1297,7 +1297,7 @@ fn exporting_playlist_groups_bundles_grouped_tracks_into_one_file() {
         only: 0,
         resampling_quality: Default::default(),
         master: false,
-        playlist_split: Some(true),
+        playlist_split: Some(true), mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false,
     };
     let written = export_playlist_tracks(&p, &out, options, true).unwrap();
     assert_eq!(written, 1, "las dos pistas están en el mismo grupo: un solo archivo");
@@ -1350,7 +1350,7 @@ fn every_export_format_reloads_with_the_right_length() {
                     sample_rate: rate,
                     stems: false,
                 multichannel: false, only: 0,
-                    resampling_quality: Default::default(), master: false, playlist_split: None,
+                    resampling_quality: Default::default(), master: false, playlist_split: None, mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false,
                 },
             )
             .unwrap();
@@ -1366,6 +1366,107 @@ fn every_export_format_reloads_with_the_right_length() {
             std::fs::remove_file(path).unwrap();
         }
     }
+}
+
+#[test]
+fn mono_option_downmixes_left_and_right_before_writing() {
+    use crate::export::*;
+    let options = Options {
+        mode: LoopMode::Song,
+        format: Format::Wav16,
+        sample_rate: 44100,
+        stems: false,
+        multichannel: false,
+        only: 0,
+        resampling_quality: Default::default(),
+        master: false,
+        playlist_split: None,
+        mp3_bitrate_kbps: 192,
+        ogg_bitrate_kbps: 192,
+        flac_compression: 5,
+        mono: true,
+    };
+    let audio: Stereo = (vec![1.0, -1.0, 0.5], vec![-1.0, 1.0, 0.5]);
+    let path = tmp("mono_downmix.wav");
+    write_audio(&path, &options, &audio).unwrap();
+    let back = load_audio(&path).unwrap();
+    assert_eq!(back.left, back.right, "en mono, los dos canales deben ser idénticos");
+    let expected = [0.0, 0.0, 0.5]; // promedio de audio.0/audio.1 por muestra
+    for (got, want) in back.left.iter().zip(expected) {
+        assert!((got - want).abs() < 0.01, "promedio esperado {want}, salió {got}");
+    }
+
+    let stereo_path = tmp("mono_downmix_stereo.wav");
+    write_audio(&stereo_path, &Options { mono: false, ..options }, &audio).unwrap();
+    let stereo_back = load_audio(&stereo_path).unwrap();
+    assert_ne!(stereo_back.left, stereo_back.right, "sin mono, los canales deben seguir siendo distintos");
+
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(stereo_path).unwrap();
+}
+
+#[test]
+fn mp3_bitrate_and_flac_compression_options_reach_ffmpeg() {
+    use crate::export::*;
+    let p = clip_project();
+    let base = Options {
+        mode: LoopMode::Song,
+        format: Format::Mp3,
+        sample_rate: 44100,
+        stems: false,
+        multichannel: false,
+        only: 0,
+        resampling_quality: Default::default(),
+        master: false,
+        playlist_split: None,
+        mp3_bitrate_kbps: 64,
+        ogg_bitrate_kbps: 192,
+        flac_compression: 5, mono: false,
+    };
+    let low = tmp("bitrate_low.mp3");
+    let high = tmp("bitrate_high.mp3");
+    export(&p, &low, base).unwrap();
+    export(&p, &high, Options { mp3_bitrate_kbps: 320, ..base }).unwrap();
+    let low_size = std::fs::metadata(&low).unwrap().len();
+    let high_size = std::fs::metadata(&high).unwrap().len();
+    assert!(high_size > low_size, "320kbps ({high_size}) debería pesar más que 64kbps ({low_size})");
+    std::fs::remove_file(low).unwrap();
+    std::fs::remove_file(high).unwrap();
+}
+
+#[test]
+fn export_dialog_estimates_duration_and_size_from_the_song_length() {
+    use crate::export::{Format, Options, estimated_bars, estimated_bytes, estimated_duration_secs};
+    let p = clip_project();
+    // 64 pasos a 120 BPM = 8 s (ver every_export_format_reloads_with_the_right_length)
+    let seconds = estimated_duration_secs(&p, LoopMode::Song);
+    assert!((seconds - 8.0).abs() < 0.01, "{seconds}");
+    // 64 pasos / 16 pasos por compás (4/4) = 4 compases
+    assert_eq!(estimated_bars(&p, LoopMode::Song), 4);
+    let options = Options {
+        mode: LoopMode::Song,
+        format: Format::Wav16,
+        sample_rate: 44100,
+        stems: false,
+        multichannel: false,
+        only: 0,
+        resampling_quality: Default::default(),
+        master: false,
+        playlist_split: None,
+        mp3_bitrate_kbps: 320,
+        ogg_bitrate_kbps: 192,
+        flac_compression: 5, mono: false,
+    };
+    let wav_bytes = estimated_bytes(seconds, &options);
+    assert_eq!(wav_bytes, (8.0 * 44100.0 * 2.0 * 2.0) as u64);
+    let mp3_bytes = estimated_bytes(seconds, &Options { format: Format::Mp3, ..options });
+    assert_eq!(mp3_bytes, (8.0 * 320_000.0 / 8.0) as u64);
+    assert!(mp3_bytes < wav_bytes, "el MP3 estimado debería pesar menos que el WAV");
+    let low_bitrate_mp3 = estimated_bytes(
+        seconds,
+        &Options { format: Format::Mp3, mp3_bitrate_kbps: 64, ..options },
+    );
+    assert!(low_bitrate_mp3 < mp3_bytes, "bajar el bitrate debería reducir el tamaño estimado");
 }
 
 #[test]
@@ -2030,7 +2131,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
                 sample_rate: 44100,
                 stems: false,
                 multichannel: false, only: 0,
-                resampling_quality: Default::default(), master: false, playlist_split: None,
+                resampling_quality: Default::default(), master: false, playlist_split: None, mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false,
             },
         )
         .unwrap();
@@ -2054,7 +2155,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
             sample_rate: 48000,
             stems: true,
                 multichannel: false, only: 0,
-            resampling_quality: Default::default(), master: false, playlist_split: None,
+            resampling_quality: Default::default(), master: false, playlist_split: None, mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false,
         },
     )
     .unwrap();
@@ -2074,7 +2175,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
     let files = export(
         &p,
         &out,
-        Options { mode: LoopMode::Song, format: Format::Wav24, sample_rate: 48000, stems: true, multichannel: true, only: 0, resampling_quality: Default::default(), master: false, playlist_split: None },
+        Options { mode: LoopMode::Song, format: Format::Wav24, sample_rate: 48000, stems: true, multichannel: true, only: 0, resampling_quality: Default::default(), master: false, playlist_split: None, mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false },
     )
     .unwrap();
     assert_eq!(files, 3);
@@ -3034,7 +3135,7 @@ fn export_refuses_to_write_a_mix_when_a_required_plugin_is_missing() {
             sample_rate: 8000,
             stems: false,
                 multichannel: false, only: 0,
-            resampling_quality: Default::default(), master: false, playlist_split: None,
+            resampling_quality: Default::default(), master: false, playlist_split: None, mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false,
         },
     );
     assert!(result.unwrap_err().contains("Instrumento ausente"));
@@ -4299,7 +4400,7 @@ fn export_can_take_only_the_chosen_inserts() {
         let files = crate::export::export(
             &p,
             &out,
-            crate::export::Options { mode: LoopMode::Pattern, format: crate::export::Format::Wav16, sample_rate: 44100, stems: true, multichannel: false, only, resampling_quality: Default::default(), master: false, playlist_split: None },
+            crate::export::Options { mode: LoopMode::Pattern, format: crate::export::Format::Wav16, sample_rate: 44100, stems: true, multichannel: false, only, resampling_quality: Default::default(), master: false, playlist_split: None, mp3_bitrate_kbps: 192, ogg_bitrate_kbps: 192, flac_compression: 5, mono: false },
         )
         .unwrap();
         let level = energy(&load_audio(&out).unwrap().left);

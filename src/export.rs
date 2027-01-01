@@ -30,7 +30,7 @@ impl Format {
             Format::Wav16 => "WAV 16 bits",
             Format::Wav24 => "WAV 24 bits",
             Format::Wav32 => "WAV 32 bits (coma flotante)",
-            Format::Mp3 => "MP3 320 kbps",
+            Format::Mp3 => "MP3",
             Format::Flac => "FLAC (sin pérdida)",
             Format::Ogg => "OGG Vorbis",
             Format::M4a => "M4A (AAC) 256 kbps",
@@ -85,6 +85,14 @@ pub struct Options {
     /// `None`: una sola mezcla. `Some(false)`: un archivo por pista de la Playlist. `Some(true)`:
     /// un archivo por grupo de pistas (pistas consecutivas con `grouped`, ver `track_groups`).
     pub playlist_split: Option<bool>,
+    /// Bitrate objetivo del códec libmp3lame, en kbps (como el slider «bits del MP3» de FL Studio).
+    pub mp3_bitrate_kbps: u32,
+    /// Bitrate objetivo del códec libvorbis, en kbps (como el slider «bits del OGG» de FL Studio).
+    pub ogg_bitrate_kbps: u32,
+    /// Nivel de compresión de FLAC, 0 (rápido) a 8 (más compacto); siempre sin pérdida.
+    pub flac_compression: u8,
+    /// «Canales: Estéreo/Mono» de FL Studio: si está activo, promedia L+R antes de escribir.
+    pub mono: bool,
 }
 
 pub type Stereo = (Vec<f32>, Vec<f32>);
@@ -215,29 +223,76 @@ pub fn render(
     }
 }
 
-pub fn write_audio(
-    path: &Path,
-    format: Format,
-    sample_rate: u32,
-    audio: &Stereo,
-) -> Result<(), String> {
-    use crate::wav::{Depth, write_wav};
+/// Duración aproximada del render (sin la cola de cola, ver `TAIL_SECONDS`): ignora los clips
+/// de tempo, como la estimación equivalente de FL Studio.
+fn render_steps(project: &ProjectState, mode: LoopMode) -> f32 {
+    match mode {
+        LoopMode::Pattern => project.active_pattern().map(|p| p.length_steps as f32).unwrap_or(16.0),
+        LoopMode::Song => project.song_length_steps(),
+    }
+}
+
+pub fn estimated_duration_secs(project: &ProjectState, mode: LoopMode) -> f32 {
+    const STEPS_PER_BEAT: f32 = 4.0;
+    render_steps(project, mode) / STEPS_PER_BEAT / project.bpm.max(1.0) * 60.0
+}
+
+/// Duración en compases, como el «Duración: 1 compás» de FL Studio.
+pub fn estimated_bars(project: &ProjectState, mode: LoopMode) -> u32 {
+    (render_steps(project, mode) / project.steps_per_bar().max(1.0)).ceil() as u32
+}
+
+/// Tamaño de archivo aproximado para mostrar antes de exportar: PCM exacto para WAV,
+/// bitrate nominal para los formatos comprimidos con uno fijo (MP3/M4A), y una estimación
+/// genérica para FLAC/OGG (su compresión real depende del contenido).
+pub fn estimated_bytes(seconds: f32, options: &Options) -> u64 {
+    let seconds = seconds.max(0.0);
+    let sample_rate = options.sample_rate;
+    let pcm = |bytes_per_sample: f32| (seconds * sample_rate as f32 * 2.0 * bytes_per_sample) as u64;
+    match options.format {
+        Format::Wav16 => pcm(2.0),
+        Format::Wav24 => pcm(3.0),
+        Format::Wav32 => pcm(4.0),
+        Format::Mp3 => (seconds * options.mp3_bitrate_kbps as f32 * 1000.0 / 8.0) as u64,
+        Format::M4a => (seconds * 256_000.0 / 8.0) as u64,
+        Format::Flac => pcm(2.0) / 2,
+        Format::Ogg => (seconds * options.ogg_bitrate_kbps as f32 * 1000.0 / 8.0) as u64,
+    }
+}
+
+pub fn write_audio(path: &Path, options: &Options, audio: &Stereo) -> Result<(), String> {
+    use crate::wav::{Depth, write_wav_channels};
+    let (format, sample_rate) = (options.format, options.sample_rate);
     let depth = match format {
-        Format::Wav16 => return write_wav(path, sample_rate, &audio.0, &audio.1, Depth::Int16),
-        Format::Wav24 => return write_wav(path, sample_rate, &audio.0, &audio.1, Depth::Int24),
-        Format::Wav32 => return write_wav(path, sample_rate, &audio.0, &audio.1, Depth::Float32),
+        Format::Wav16 => Depth::Int16,
+        Format::Wav24 => Depth::Int24,
+        Format::Wav32 => Depth::Float32,
         Format::Flac => Depth::Int24,
         Format::Mp3 | Format::Ogg | Format::M4a => Depth::Float32,
     };
+    // «Canales: Estéreo/Mono» de FL Studio: promedia L+R antes de escribir.
+    let mono_buffer;
+    let channels: Vec<&[f32]> = if options.mono {
+        mono_buffer = audio.0.iter().zip(&audio.1).map(|(l, r)| (l + r) * 0.5).collect::<Vec<f32>>();
+        vec![mono_buffer.as_slice()]
+    } else {
+        vec![audio.0.as_slice(), audio.1.as_slice()]
+    };
+    if matches!(format, Format::Wav16 | Format::Wav24 | Format::Wav32) {
+        return write_wav_channels(path, sample_rate, &channels, depth);
+    }
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp.wav");
     let temporary = PathBuf::from(temporary);
-    write_wav(&temporary, sample_rate, &audio.0, &audio.1, depth)?;
-    let codec: &[&str] = match format {
-        Format::Mp3 => &["-codec:a", "libmp3lame", "-b:a", "320k"],
-        Format::Ogg => &["-codec:a", "libvorbis", "-q:a", "7"],
-        Format::M4a => &["-codec:a", "aac", "-b:a", "256k"],
-        _ => &["-codec:a", "flac"],
+    write_wav_channels(&temporary, sample_rate, &channels, depth)?;
+    let mp3_bitrate = format!("{}k", options.mp3_bitrate_kbps.clamp(64, 320));
+    let ogg_bitrate = format!("{}k", options.ogg_bitrate_kbps.clamp(64, 320));
+    let flac_level = options.flac_compression.min(8).to_string();
+    let codec: Vec<&str> = match format {
+        Format::Mp3 => vec!["-codec:a", "libmp3lame", "-b:a", &mp3_bitrate],
+        Format::Ogg => vec!["-codec:a", "libvorbis", "-b:a", &ogg_bitrate],
+        Format::M4a => vec!["-codec:a", "aac", "-b:a", "256k"],
+        _ => vec!["-codec:a", "flac", "-compression_level", &flac_level],
     };
     // argumentos sueltos, sin shell: los nombres de archivo no se interpretan
     let result = std::process::Command::new("ffmpeg")
@@ -369,7 +424,7 @@ pub fn export_playlist_tracks(
             safe_name(&name),
             options.format.extension()
         ));
-        write_audio(&file, options.format, options.sample_rate, &rendered.master)?;
+        write_audio(&file, &options, &rendered.master)?;
         written += 1;
     }
     Ok(written)
@@ -469,7 +524,7 @@ pub fn export(project: &ProjectState, path: &Path, options: Options) -> Result<u
     if options.master {
         master_buffer(&mut rendered.master, options.sample_rate);
     }
-    write_audio(path, options.format, options.sample_rate, &rendered.master)?;
+    write_audio(path, &options, &rendered.master)?;
     let base = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -510,7 +565,7 @@ pub fn export(project: &ProjectState, path: &Path, options: Options) -> Result<u
             "{base} - {index:02} {name}.{}",
             options.format.extension()
         ));
-        write_audio(&file, options.format, options.sample_rate, audio)?;
+        write_audio(&file, &options, audio)?;
     }
     Ok(1 + rendered.stems.len())
 }

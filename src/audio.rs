@@ -2942,6 +2942,9 @@ pub fn render_project_to_wav(
         resampling_quality: crate::audio_settings::ResamplingQuality::default(),
         master: false,
         playlist_split: None,
+        mp3_bitrate_kbps: 192,
+        ogg_bitrate_kbps: 192,
+        flac_compression: 5, mono: false,
     };
     crate::export::export(project, path, options).map(|_| ())
 }
