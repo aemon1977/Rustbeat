@@ -712,6 +712,59 @@ fn asio_probe(mode: String) {
             dump_captured_wav(&mut |s: &str| line!("{s}"), "m_entrada", &captured, rec.channels, rec.sample_rate);
         }
 
+        // C: igual que M, pero activando lo que hace de verdad el botón Grabar y que M nunca
+        // probó: el clic del metrónomo durante la grabación (ClickWhileRecording) y la cuenta
+        // atrás (CountIn). El usuario confirmó que en su proyecto real no suena ningún
+        // instrumento ni patrón (la plantilla de 4 canales no tiene ningún paso activado) — lo
+        // único que puede estar sonando de verdad al grabar, aparte de su propio micrófono, es
+        // ese clic. Si aquí aparece el pitido, el fallo está en el metrónomo/cuenta atrás, no en
+        // la mezcla en general.
+        "c" => {
+            line!("-- C: motor + escucha directa + SetRecording + ClickWhileRecording + CountIn (como el botón Grabar real) --");
+            let audio = audio::AudioEngineHandle::start(model::ProjectState::new_empty());
+            line!("salida abierta: {}", audio.telemetry.audio_device_name.lock());
+            let (feed, reader) = monitor::bridge();
+            audio.send(audio::AudioCommand::SetMonitor(Some(Box::new(reader))));
+            audio.send(audio::AudioCommand::MonitorAll(true));
+            std::thread::sleep(Duration::from_millis(500));
+
+            let rec = match input::Recorder::start_with_monitor(Some(feed), true) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    line!("[C] ERROR al abrir la entrada: {e}");
+                    line!("=== fin de la prueba (modo={mode}), log en {} ===", log_path.display());
+                    return;
+                }
+            };
+            line!("[C] entrada abierta: {} ({} Hz, {} canales)", rec.device_name, rec.sample_rate, rec.channels);
+            rec.begin_take();
+
+            audio.send(audio::AudioCommand::SetRecording(true));
+            audio.send(audio::AudioCommand::ClickWhileRecording(true));
+            audio.send(audio::AudioCommand::CountIn(16.0));
+
+            for i in 0..8 {
+                std::thread::sleep(Duration::from_millis(500));
+                let (raw_e, raw_x) = raw_driver_counts();
+                line!(
+                    "[C t={}ms] callbacks_salida={} xruns_salida={} | driver_crudo: entradas={} salidas={} | xruns_entrada={} dropped={} cola_monitor={} perdidas_monitor={}",
+                    (i + 1) * 500,
+                    audio.telemetry.output_callbacks.load(Ordering::Relaxed),
+                    audio.telemetry.xruns.load(Ordering::Relaxed),
+                    raw_e,
+                    raw_x,
+                    rec.xruns_now(),
+                    rec.dropped_now(),
+                    audio.telemetry.monitor_queue_frames.load(Ordering::Relaxed),
+                    audio.telemetry.monitor_lost_frames.load(Ordering::Relaxed)
+                );
+            }
+            let (captured, dropped) = rec.end_take();
+            let peak = captured.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            line!("[C] toma: frames={} (canales incl.) dropped={} pico={:.5}", captured.len(), dropped, peak);
+            dump_captured_wav(&mut |s: &str| line!("{s}"), "c_entrada", &captured, rec.channels, rec.sample_rate);
+        }
+
         // P: igual que M (escucha directa activada), pero además con un patrón de batería real
         // sonando por el mezclador durante toda la toma (como el proyecto real del usuario, que
         // tenía un patrón de 4 pistas a 130 BPM reproduciéndose al grabar) — ni R ni M reproducen
