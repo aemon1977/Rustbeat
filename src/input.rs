@@ -281,9 +281,6 @@ struct CaptureBlock {
 }
 
 /// Estado de la toma en curso, compartido entre el hilo recolector y `begin_take`/`end_take`.
-/// Separado de los campos del propio `Recorder` porque este estado se reinicia en cada toma,
-/// mientras que el flujo de audio de debajo (bajo ASIO) se queda abierto entre tomas: ver
-/// `Recorder::begin_take`.
 #[derive(Default)]
 struct TakeState {
     active: bool,
@@ -347,9 +344,8 @@ impl Recorder {
     ) -> Result<Self, String> {
         let settings = crate::audio_settings::Settings::load();
         let host = crate::audio_settings::preferred_host(&settings);
-        // Un nombre de dispositivo guardado es específico del host (ASIO/WASAPI): si se cambia de
-        // host (p. ej. al desactivar "Usar ASIO") el nombre recordado deja de existir y hay que
-        // caer a la entrada predeterminada en vez de negarse a grabar.
+        // Un dispositivo guardado por nombre puede desaparecer (se desconecta la interfaz, cambia
+        // de nombre...): cae a la entrada predeterminada en vez de negarse a grabar.
         let mut device_warning = None;
         let device = match &settings.input_device {
             Some(name) => crate::audio_settings::find_device(true, name, &settings).or_else(|| {
@@ -475,9 +471,7 @@ impl Recorder {
                 let mut state = take_w.lock();
                 if state.active {
                     // Todo lo relativo a esta toma (forma de onda y muestras guardadas) se mide
-                    // desde su propio primer bloque, no desde que se abrió el flujo: bajo ASIO
-                    // (ver `begin_take`) el flujo se queda abierto entre tomas, y `block.start_frame`
-                    // sigue creciendo mientras tanto.
+                    // desde su propio primer bloque, no desde que se abrió el flujo.
                     let start_frame = *state.start_frame.get_or_insert(block.start_frame);
                     let rel_start = block.start_frame - start_frame;
                     {
@@ -533,14 +527,9 @@ impl Recorder {
         Ok(recorder)
     }
 
-    /// Empieza (o reinicia) una toma sobre este flujo ya abierto, sin tocarlo: bajo ASIO, cerrar
-    /// y volver a abrir la entrada mientras la salida ya está sonando obliga al driver a recrear
-    /// TODOS los búferes (entrada y salida juntos, el proceso solo puede tener una sesión ASIO), y
-    /// eso deja inválidos los que la salida ya estaba usando — el clic de cuenta atrás deja de
-    /// sonar y la grabación se corta sola. Por eso, bajo ASIO, el mismo `Recorder` se reutiliza
-    /// para todas las tomas de la sesión (ver `start_audio_take`/`finish_audio_take` en main.rs) en
-    /// vez de abrir uno nuevo cada vez: solo se reinicia este estado, nunca el flujo de audio.
-    pub fn begin_take(&self) {
+    /// Arma el estado de una toma nueva sobre el flujo recién abierto (llamado una sola vez, desde
+    /// `start`/`start_with_monitor` cuando `capture` es `true`).
+    fn begin_take(&self) {
         let mut state = self.take.lock();
         state.active = true;
         state.start_frame = None;
@@ -563,7 +552,7 @@ impl Recorder {
     /// (ver `begin_take`). Las muestras están relativas al primer bloque de la toma; el hueco
     /// final hasta el último bloque recibido se rellena con silencio, igual que antes hacía
     /// `finish_tracks` con el total absoluto del flujo.
-    pub fn end_take(&self) -> (Vec<f32>, u64) {
+    fn end_take(&self) -> (Vec<f32>, u64) {
         let mut state = self.take.lock();
         state.active = false;
         let frames = (self.total.load(std::sync::atomic::Ordering::Relaxed))

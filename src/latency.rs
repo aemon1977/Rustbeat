@@ -158,8 +158,8 @@ pub fn measure(settings: &Settings) -> Result<(f32, Option<String>), String> {
     let in_rate = in_stream_cfg.sample_rate;
 
     let shared = Arc::new(Shared { emitted: Mutex::new(None), first_input: Mutex::new(None), recorded: Mutex::new(Vec::new()) });
-    // Misma lista de formatos que input.rs/audio.rs: un driver ASIO real suele entregar I32 o
-    // I24, no solo F32/I16, y sin esto "Medir latencia" fallaba con casi cualquier interfaz ASIO.
+    // Misma lista de formatos que input.rs/audio.rs: algunas interfaces entregan I32 o I24, no
+    // solo F32/I16, y sin esto "Medir latencia" fallaba con esas interfaces.
     let build_input = |cfg: cpal::StreamConfig| -> Result<cpal::Stream, String> {
         match in_format {
             cpal::SampleFormat::F32 => input_stream::<f32>(&in_dev, cfg, shared.clone()),

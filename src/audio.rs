@@ -150,9 +150,6 @@ pub struct AudioTelemetry {
     pub xruns: AtomicU32,
     pub stream_errors: AtomicU32,
     pub buffer_frames: AtomicU32,
-    /// Veces que se ha invocado el callback de salida desde que arrancó el motor (diagnóstico:
-    /// ver `rustbeat --asio-probe`). Se incrementa siempre, independientemente de `is_playing`.
-    pub output_callbacks: std::sync::atomic::AtomicU64,
     /// Retardo (en frames de entrada) que de verdad guarda la cola del monitor; 0 si no hay monitor activo
     pub monitor_queue_frames: AtomicU32,
     /// Frames perdidos por desbordamiento del canal del monitor (cola llena) desde que arrancó el motor
@@ -183,9 +180,6 @@ pub struct AudioTelemetry {
     /// «Safe overloads» está cediendo la prioridad ahora mismo porque el callback iba muy justo
     /// de tiempo varias veces seguidas (ver `output_stream`).
     pub safe_overload_active: AtomicBool,
-    /// El motor activo ahora mismo abrió de verdad el host ASIO (no solo lo pide `Settings`: ver
-    /// `AudioEngineHandle::start`). Gatea el botón «Mostrar panel ASIO» en el diálogo de ajustes.
-    pub using_asio: AtomicBool,
 }
 
 /// No se pidió ninguna prioridad especial (nivel 0): comportamiento de siempre.
@@ -261,7 +255,6 @@ impl AudioTelemetry {
             xruns: AtomicU32::new(0),
             stream_errors: AtomicU32::new(0),
             buffer_frames: AtomicU32::new(0),
-            output_callbacks: std::sync::atomic::AtomicU64::new(0),
             monitor_queue_frames: AtomicU32::new(0),
             monitor_lost_frames: AtomicU32::new(0),
             device_channels: AtomicU32::new(0),
@@ -285,7 +278,6 @@ impl AudioTelemetry {
             }),
             priority_status: AtomicU8::new(PRIORITY_NORMAL),
             safe_overload_active: AtomicBool::new(false),
-            using_asio: AtomicBool::new(false),
         }
     }
 
@@ -2610,9 +2602,8 @@ impl AudioEngineHandle {
         let running = Arc::new(AtomicBool::new(true));
         let settings = crate::audio_settings::Settings::load();
         let host = crate::audio_settings::preferred_host(&settings);
-        // Un nombre de dispositivo guardado es específico del host (ASIO/WASAPI): si se cambia de
-        // host (p. ej. al desactivar "Usar ASIO") el nombre recordado deja de existir y hay que
-        // caer a la salida predeterminada en vez de negarse a arrancar el audio.
+        // Un dispositivo guardado por nombre puede desaparecer (se desconecta la interfaz, cambia
+        // de nombre...): cae a la predeterminada en vez de negarse a arrancar el audio.
         let device = match &settings.output_device {
             Some(name) => crate::audio_settings::find_device(false, name, &settings)
                 .or_else(|| host.default_output_device()),
@@ -2640,11 +2631,6 @@ impl AudioEngineHandle {
                         cfg.channels,
                         host.id().name()
                     )));
-                    // `HostId::Asio` solo existe compilado con la feature `asio` (ver `preferred_host`).
-                    #[cfg(all(windows, feature = "asio"))]
-                    telemetry
-                        .using_asio
-                        .store(host.id() == cpal::HostId::Asio, Ordering::Relaxed);
                     let stream_res = match format {
                         cpal::SampleFormat::F32 => output_stream::<f32>(
                             &dev,
@@ -3299,7 +3285,6 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     dev.build_output_stream(
         cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-            tel_cb.output_callbacks.fetch_add(1, Ordering::Relaxed);
             let start_t = std::time::Instant::now();
             if !priority_applied {
                 // Con prioridad 0 ("Normal") no se toca nada: `apply_audio_thread_priority(0)`

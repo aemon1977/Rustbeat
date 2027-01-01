@@ -38,11 +38,6 @@ pub struct Settings {
     /// La guía rápida se abre sola la primera vez
     #[serde(default)]
     pub guide_seen: bool,
-    /// Windows, con la feature "asio" compilada y un driver ASIO instalado: usarlo en vez de
-    /// WASAPI. Nunca se activa solo: si cambia a mitad de uso, los nombres de dispositivo
-    /// guardados (de un host distinto) dejan de existir y hay que volver a elegirlos.
-    #[serde(default)]
-    pub use_asio: bool,
     /// Calidad de interpolación al reproducir una muestra transpuesta (Sampler/Audio Clip).
     #[serde(default)]
     pub resampling_quality: ResamplingQuality,
@@ -470,25 +465,10 @@ fn track_picker(ui: &mut egui::Ui, id_salt: &str, track: &mut usize) -> egui::Re
         .response
 }
 
-/// Host de cpal a usar. En Windows, WASAPI (el host por defecto) siempre llama al búfer con el
-/// periodo que decide el propio dispositivo, sea cual sea el tamaño de búfer pedido: no hay forma
-/// de bajar de ahí sin modo exclusivo, que cpal no implementa. ASIO sí lo hace (bypasa la pila de
-/// WASAPI), pero solo se prueba si el usuario lo pide explícitamente (`settings.use_asio`): los
-/// nombres de dispositivo guardados son de un host concreto, así que cambiar de host solo no
-/// pasa inadvertido. En Linux (ALSA) y macOS (CoreAudio) el búfer pedido sí controla el periodo
-/// real, así que ahí siempre es el host por defecto.
-pub fn preferred_host(settings: &Settings) -> cpal::Host {
-    #[cfg(all(windows, feature = "asio"))]
-    {
-        if settings.use_asio {
-            if let Ok(host) = cpal::host_from_id(cpal::HostId::Asio) {
-                if host.devices().is_ok_and(|mut d| d.next().is_some()) {
-                    return host;
-                }
-            }
-        }
-    }
-    let _ = settings;
+/// Host de cpal a usar. Siempre el host por defecto del sistema (WASAPI en Windows, ALSA en
+/// Linux, CoreAudio en macOS): Rustbeat ya no ofrece ASIO (ver el historial de `preferred_host`
+/// en git para el porqué).
+pub fn preferred_host(_settings: &Settings) -> cpal::Host {
     cpal::default_host()
 }
 
@@ -674,11 +654,11 @@ fn validate_buffer(
     Ok(())
 }
 
-/// Un nombre de dispositivo guardado es específico del host (ASIO/WASAPI): tras cambiar de host
-/// (p. ej. al tocar "Usar ASIO") el nombre recordado puede dejar de existir. Igual que al abrir
-/// de verdad el audio (`AudioEngineHandle::start`, `Recorder::start_with_monitor`), eso cae a la
-/// predeterminada en vez de bloquear el guardado: negarse a guardar por un nombre obsoleto de un
-/// host que ya no se usa impediría guardar cualquier otro ajuste (p. ej. monitorizar la entrada).
+/// Un dispositivo guardado por nombre puede desaparecer (se desconecta la interfaz, cambia de
+/// nombre...). Igual que al abrir de verdad el audio (`AudioEngineHandle::start`,
+/// `Recorder::start_with_monitor`), eso cae a la predeterminada en vez de bloquear el guardado:
+/// negarse a guardar por un nombre obsoleto impediría guardar cualquier otro ajuste (p. ej.
+/// monitorizar la entrada).
 fn validate(settings: &Settings) -> Result<(), String> {
     let host = preferred_host(settings);
     let output = match &settings.output_device {
@@ -745,10 +725,6 @@ pub struct LiveTelemetry {
     pub priority_status: u8,
     /// «Safe overloads» está cediendo la prioridad ahora mismo porque el callback va justo de tiempo.
     pub safe_overload_active: bool,
-    /// El motor que está sonando ahora mismo abrió de verdad el host ASIO (no solo lo pide
-    /// `Settings.use_asio`, que puede estar marcado sin guardar, o haber fallado al abrir ASIO y
-    /// haber caído a WASAPI). Gatea el botón «Mostrar panel ASIO».
-    pub asio_active: bool,
 }
 
 impl Dialog {
@@ -905,18 +881,6 @@ impl Dialog {
                 let max_height = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 35.0).max(200.0);
                 egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
                 theme::fl_section_card(ui, "Entrada / salida", |ui| {
-                #[cfg(all(windows, feature = "asio"))]
-                {
-                    if theme::fl_radio_row(ui, &mut self.settings.use_asio, "Usar ASIO en vez de WASAPI", theme::FL_GREEN)
-                        .on_hover_text("Solo si tienes instalado un driver ASIO para tu interfaz. Cambia los nombres de dispositivo disponibles: vuelve a elegir salida y entrada después de activarlo o desactivarlo, y pulsa «Buscar de nuevo».")
-                        .changed()
-                    {
-                        self.devices = device_labels(false, &self.settings);
-                        self.inputs = device_labels(true, &self.settings);
-                        self.default_output = default_label(false, &self.settings);
-                        self.default_input = default_label(true, &self.settings);
-                    }
-                }
                 ui.horizontal(|ui| {
                     ui.label(format!(
                         "Detectados: {} de salida, {} de entrada",
@@ -1128,42 +1092,6 @@ impl Dialog {
                                     } else {
                                         ui.label(egui::RichText::new("Búfer: automático").weak());
                                     }
-                                    // Deshabilitado salvo en Windows con ASIO activado: lo
-                                    // pintamos siempre como botón, nunca como texto suelto, para
-                                    // no sugerir que es solo una etiqueta en las plataformas donde
-                                    // no aplica.
-                                    // El motor activo de verdad, no el ajuste sin guardar: si el
-                                    // usuario acaba de marcar la casilla, o ASIO falló al abrir y
-                                    // se cayó a WASAPI, el panel sigue deshabilitado hasta que el
-                                    // motor realmente abra ASIO (ver `AudioEngineHandle::start`).
-                                    let asio_available = live.asio_active;
-                                    let clicked = ui
-                                        .add_enabled(asio_available, egui::Button::new("Mostrar panel ASIO"))
-                                        .on_disabled_hover_text("Solo disponible con ASIO activado en Windows.")
-                                        .on_hover_text("Abre la ventana de ajustes del propio driver ASIO (sin probar en Windows real: avisa aquí mismo si algo falla).")
-                                        .clicked();
-                                    #[cfg(all(windows, feature = "asio"))]
-                                    if clicked {
-                                        self.message = match asio_sys::show_control_panel() {
-                                            // ponytail: ASIOControlPanel() puede devolver Ok sin que
-                                            // se vea ninguna ventana (driver sin panel propio, o
-                                            // panel abierto sin foco detrás de Rustbeat) — sin
-                                            // hardware Windows a mano no se puede distinguir cuál es
-                                            // el caso, así que lo dejamos también en stderr para
-                                            // poder revisarlo tras relanzar con salida redirigida a
-                                            // un archivo.
-                                            Ok(()) => {
-                                                eprintln!("asio_sys::show_control_panel() -> Ok");
-                                                "Panel ASIO abierto (si no ves ninguna ventana nueva, puede que esté detrás de esta o que el driver no tenga panel propio).".to_string()
-                                            }
-                                            Err(e) => {
-                                                eprintln!("asio_sys::show_control_panel() -> Err: {e}");
-                                                format!("No se pudo abrir el panel ASIO: {e}")
-                                            }
-                                        };
-                                    }
-                                    #[cfg(not(all(windows, feature = "asio")))]
-                                    let _ = clicked;
                                 });
                             });
                             ui.add_space(24.0);
