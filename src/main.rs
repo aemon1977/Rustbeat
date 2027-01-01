@@ -441,6 +441,125 @@ fn dump_captured_wav(line: &mut dyn FnMut(&str), label: &str, interleaved: &[f32
 /// propósito mientras el flujo está "Starting" (algunos drivers USB los mandan de forma espuria),
 /// así que si FL Studio ASIO manda uno de verdad y espera a que el host reinicie, nunca llegaríamos
 /// a verlo por el callback de error de cpal.
+/// Abre ENTRADA además de salida por asio-sys directo (sin pasar por cpal, sin nuestro parche
+/// del guard de `buffer_index`), y vuelca en crudo los primeros bytes del canal 0 de entrada tal
+/// como los entrega el driver, junto con `input_data_type()`. Con esto se responde de forma
+/// directa: ¿el driver ya entrega basura en ese formato (entonces no hay nada que arreglar en
+/// Rustbeat/cpal, hay que usar WASAPI en esta máquina), o llegan números con pinta de señal
+/// normal en el tipo real que declara el driver pero cpal los está interpretando con el tipo
+/// equivocado (entonces el fallo es nuestro, en el cpal vendorizado)?
+#[cfg(all(windows, feature = "asio"))]
+fn raw_asio_input_dump(line: &mut dyn FnMut(&str)) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let asio = asio_sys::Asio::new();
+    let driver = match asio.load_driver("FL Studio ASIO") {
+        Ok(d) => d,
+        Err(e) => {
+            line(&format!("[D] ERROR al cargar el driver: {e}"));
+            return;
+        }
+    };
+    let input_type = driver.input_data_type();
+    line(&format!("[D] input_data_type() = {input_type:?}"));
+    let output_type = driver.output_data_type();
+    line(&format!("[D] output_data_type() = {output_type:?}"));
+
+    let channels = match driver.channels() {
+        Ok(c) => c,
+        Err(e) => {
+            line(&format!("[D] ERROR al pedir canales: {e}"));
+            return;
+        }
+    };
+    line(&format!("[D] canales: entradas={}, salidas={}", channels.ins, channels.outs));
+
+    let count = Arc::new(AtomicU64::new(0));
+    let count_cb = count.clone();
+    let dumped = Arc::new(Mutex::new(false));
+    let dumped_cb = dumped.clone();
+    let streams_for_cb = driver.streams();
+    let lines_for_cb: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let lines_cb = lines_for_cb.clone();
+    driver.add_callback(move |info| {
+        let n = count_cb.fetch_add(1, Ordering::Relaxed);
+        // Esperar unas cuantas vueltas a que el flujo se asiente antes de volcar.
+        if n == 20 {
+            let mut already = dumped_cb.lock().unwrap();
+            if !*already {
+                *already = true;
+                if let Ok(streams) = streams_for_cb.lock() {
+                    if let Some(input) = &streams.input {
+                        if let Some(buf_info) = input.buffer_infos.iter().find(|b| b.is_input != 0 && b.channel_num == 0) {
+                            let ptr = buf_info.buffers[info.buffer_index as usize] as *const u8;
+                            let byte_len = (input.buffer_size as usize) * 4; // 4 bytes por palabra, sea cual sea el tipo
+                            let bytes = unsafe { std::slice::from_raw_parts(ptr, byte_len.min(32 * 4)) };
+                            let mut out = lines_cb.lock().unwrap();
+                            out.push(format!(
+                                "[D] buffer_index={} primeras 32 palabras (hex u32 LE): {}",
+                                info.buffer_index,
+                                bytes
+                                    .chunks_exact(4)
+                                    .map(|w| format!("{:08X}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ));
+                            out.push(format!(
+                                "[D] mismas palabras interpretadas como f32 LE: {}",
+                                bytes
+                                    .chunks_exact(4)
+                                    .map(|w| format!("{:.5}", f32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ));
+                            out.push(format!(
+                                "[D] mismas palabras interpretadas como i32 LE normalizado: {}",
+                                bytes
+                                    .chunks_exact(4)
+                                    .map(|w| format!("{:.5}", i32::from_le_bytes([w[0], w[1], w[2], w[3]]) as f64 / i32::MAX as f64))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ));
+                        } else {
+                            lines_cb.lock().unwrap().push("[D] no se encontró el canal 0 de entrada en buffer_infos".into());
+                        }
+                    } else {
+                        lines_cb.lock().unwrap().push("[D] streams.input es None en el callback".into());
+                    }
+                }
+            }
+        }
+    });
+
+    if let Err(e) = driver.prepare_output_stream(None, 2.min(channels.outs.max(0) as usize).max(1), None) {
+        line(&format!("[D] ERROR al preparar la salida: {e}"));
+        return;
+    }
+    let out_streams = driver.streams();
+    let existing_output = out_streams.lock().ok().and_then(|mut s| s.output.take());
+    if let Err(e) = driver.prepare_input_stream(existing_output, 2.min(channels.ins.max(0) as usize).max(1), None) {
+        line(&format!("[D] ERROR al preparar la entrada: {e}"));
+        return;
+    }
+    if let Err(e) = driver.start() {
+        line(&format!("[D] ERROR al arrancar: {e}"));
+        return;
+    }
+    line("[D] arrancado, esperando el volcado...");
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(300));
+        if *dumped.lock().unwrap() {
+            break;
+        }
+    }
+    for l in lines_for_cb.lock().unwrap().drain(..) {
+        line(&l);
+    }
+    line(&format!("[D] callbacks totales vistos: {}", count.load(Ordering::Relaxed)));
+}
+
 #[cfg(all(windows, feature = "asio"))]
 fn raw_asio_probe(line: &mut dyn FnMut(&str)) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -579,6 +698,19 @@ fn asio_probe(mode: String) {
             }
             Err(e) => line!("[A0] ERROR: {e}"),
         },
+
+        // D: abre entrada y salida por asio-sys directo (sin cpal, sin nuestro parche) y vuelca
+        // en crudo los primeros bytes de entrada tal como los entrega el driver — para saber si
+        // la basura ya viene así del propio driver/hardware, o si cpal la está decodificando mal.
+        "d" => {
+            #[cfg(all(windows, feature = "asio"))]
+            {
+                let mut emit = |s: &str| line!("{s}");
+                raw_asio_input_dump(&mut emit);
+            }
+            #[cfg(not(all(windows, feature = "asio")))]
+            line!("[D] esta sonda es solo para Windows con ASIO");
+        }
 
         // E0: asio-sys directo, solo, con los mismos contadores crudos para comparar con A0.
         "e0" => {
