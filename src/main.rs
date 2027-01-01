@@ -190,6 +190,7 @@ struct FlRustStudioApp {
     last_expanded_fx: Option<u64>,
     project_path: Option<std::path::PathBuf>,
     recent: Vec<std::path::PathBuf>,
+    recent_export_formats: Vec<export::Format>,
     autosaves: Vec<(std::path::PathBuf, std::time::SystemTime)>,
     sound_folders: Vec<std::path::PathBuf>,
     last_autosave: std::time::Instant,
@@ -388,6 +389,7 @@ impl FlRustStudioApp {
             last_expanded_fx: None,
             project_path: None,
             recent: files::load_recent(&files::config_dir()),
+            recent_export_formats: files::load_recent_formats(&files::config_dir()),
             autosaves: files::list_autosaves(&files::config_dir()),
             history: {
                 let mut h = history::History::new(&project);
@@ -1499,9 +1501,13 @@ use egui::{Key, Modifiers};
             if !typing && i.consume_key(Modifiers::NONE, Key::F10) {
                 Some(ToolbarAction::AudioSettings)
             } else if !typing && i.consume_key(Modifiers::COMMAND, Key::R) {
-                Some(ToolbarAction::ExportWavSong(export::Format::Wav16))
+                Some(ToolbarAction::ExportAudio(export::Format::Wav16))
+            } else if !typing && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R) {
+                Some(ToolbarAction::ExportAudio(export::Format::Mp3))
             } else if !typing && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::M) {
                 Some(ToolbarAction::ExportMidi)
+            } else if !typing && i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::M) {
+                Some(ToolbarAction::ExportMaster(export::Format::Wav16))
             } else if !typing && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::H) {
                 Some(ToolbarAction::ResetWindowLayout)
             } else if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
@@ -1608,21 +1614,33 @@ use egui::{Key, Modifiers};
         }
     }
 
-    fn open_export(&mut self, mode: LoopMode, format: export::Format) {
+    fn default_export_options(&self, mode: LoopMode, format: export::Format) -> export::Options {
+        export::Options {
+            mode,
+            format,
+            sample_rate: 44100,
+            stems: false,
+            multichannel: false,
+            only: 0,
+            resampling_quality: audio_settings::Settings::load().resampling_quality,
+            master: false,
+            playlist_split: None,
+        }
+    }
+
+    fn open_export_with(&mut self, options: export::Options) {
         if license::load().is_none() {
             self.license_open = true;
             self.license_message = "Versión de prueba: activa una licencia (Ayuda > Activar licencia) para poder exportar.".into();
             self.hint = self.license_message.clone();
             return;
         }
-        self.export_dialog = Some(export::Options {
-            mode,
-            format,
-            sample_rate: 44100,
-            stems: false,
-            multichannel: false, only: 0,
-            resampling_quality: audio_settings::Settings::load().resampling_quality,
-        });
+        self.export_dialog = Some(options);
+    }
+
+    fn open_export(&mut self, mode: LoopMode, format: export::Format) {
+        let options = self.default_export_options(mode, format);
+        self.open_export_with(options);
     }
 
     /// Congelar una pista renderiza la canción: se hace en otro hilo con una copia del proyecto
@@ -1695,10 +1713,11 @@ use egui::{Key, Modifiers};
         let (mut start, mut cancel) = (false, false);
         let modal = egui::Modal::new(egui::Id::new("fl_export")).show(ctx, |ui| {
             ui.set_width(340.0);
-            ui.heading(if options.mode == LoopMode::Song {
-                "Exportar canción"
-            } else {
-                "Exportar patrón"
+            ui.heading(match (options.mode, options.playlist_split) {
+                (_, Some(false)) => "Exportar un archivo por pista de la Playlist",
+                (_, Some(true)) => "Exportar un archivo por grupo de pistas de la Playlist",
+                (LoopMode::Song, None) => "Exportar canción",
+                (LoopMode::Pattern, None) => "Exportar patrón",
             });
             ui.horizontal(|ui| {
                 ui.label("Formato:");
@@ -1747,15 +1766,19 @@ use egui::{Key, Modifiers};
                     }
                 });
             });
-            ui.checkbox(
-                &mut options.stems,
-                "Pistas por separado (un archivo por inserción)",
+            ui.add_enabled(
+                options.playlist_split.is_none(),
+                egui::Checkbox::new(&mut options.stems, "Pistas por separado (un archivo por inserción)"),
             );
             let wav = matches!(options.format, export::Format::Wav16 | export::Format::Wav24 | export::Format::Wav32);
             ui.add_enabled(
-                options.stems && wav,
+                options.stems && wav && options.playlist_split.is_none(),
                 egui::Checkbox::new(&mut options.multichannel, "…en un solo WAV multicanal (un par de canales por inserción)"),
             );
+            ui.checkbox(
+                &mut options.master,
+                "Masterizar (limitador de techo + ajuste de volumen)",
+            ).on_hover_text("Aproxima el volumen final a un nivel de referencia de streaming y evita que recorte. No sube nada a ningún sitio.");
             ui.horizontal(|ui| {
                 start = ui
                     .add_enabled(!busy, egui::Button::new("Exportar..."))
@@ -1783,14 +1806,18 @@ use egui::{Key, Modifiers};
                 return;
             };
             let path = path.with_extension(extension);
+            files::add_recent_format(&files::config_dir(), &mut self.recent_export_formats, options.format);
             self.plugins.capture_states(&mut self.project);
             let project = self.project.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             self.export_job = Some(rx);
             self.hint = "Exportando...".into();
             std::thread::spawn(move || {
-                let result = export::export(&project, &path, options)
-                    .map(|n| format!("Exportado: {} ({n} archivos)", path.display()));
+                let result = match options.playlist_split {
+                    Some(by_group) => export::export_playlist_tracks(&project, &path, options, by_group),
+                    None => export::export(&project, &path, options),
+                }
+                .map(|n| format!("Exportado: {} ({n} archivos)", path.display()));
                 let _ = tx.send(result);
             });
         }
@@ -2202,6 +2229,7 @@ impl eframe::App for FlRustStudioApp {
             self.recorder.is_some(),
             &self.recent,
             &self.autosaves,
+            &self.recent_export_formats,
         );
 
         let requested = self.queued.take().or(shortcut).unwrap_or(toolbar_action);
@@ -2328,8 +2356,62 @@ impl eframe::App for FlRustStudioApp {
             ToolbarAction::SaveProjectAs => {
                 self.save(true);
             }
-            ToolbarAction::ExportWavPattern(format) => self.open_export(LoopMode::Pattern, format),
-            ToolbarAction::ExportWavSong(format) => self.open_export(LoopMode::Song, format),
+            ToolbarAction::ExportAudio(format) => self.open_export(self.project.loop_mode, format),
+            ToolbarAction::ExportMaster(format) => {
+                let mut options = self.default_export_options(self.project.loop_mode, format);
+                options.master = true;
+                self.open_export_with(options);
+            }
+            ToolbarAction::ExportPlaylistTracks(format) => {
+                let mut options = self.default_export_options(LoopMode::Song, format);
+                options.playlist_split = Some(false);
+                self.open_export_with(options);
+            }
+            ToolbarAction::ExportPlaylistGroups(format) => {
+                let mut options = self.default_export_options(LoopMode::Song, format);
+                options.playlist_split = Some(true);
+                self.open_export_with(options);
+            }
+            ToolbarAction::ExportProjectStructure => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{} - estructura.txt", export::safe_name(&self.project.name)))
+                    .add_filter("Texto", &["txt"])
+                    .save_file()
+                {
+                    let report = export::project_structure_report(&self.project);
+                    self.hint = match std::fs::write(&path, report) {
+                        Ok(()) => format!("Escrito: {}", path.display()),
+                        Err(e) => format!("No se pudo escribir: {e}"),
+                    };
+                }
+            }
+            ToolbarAction::ExportProjectData => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.json", export::safe_name(&self.project.name)))
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    self.hint = match serde_json::to_string_pretty(&self.project) {
+                        Ok(json) => match std::fs::write(&path, json) {
+                            Ok(()) => format!("Escrito: {}", path.display()),
+                            Err(e) => format!("No se pudo escribir: {e}"),
+                        },
+                        Err(e) => format!("No se pudo generar: {e}"),
+                    };
+                }
+            }
+            ToolbarAction::ExportLoopPackage => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{} - paquete.flrs.gz", export::safe_name(&self.project.name)))
+                    .add_filter("Paquete comprimido", &["gz"])
+                    .save_file()
+                {
+                    self.hint = match export::compressed_loop_package(&self.project, &path) {
+                        Ok(()) => format!("Escrito: {}", path.display()),
+                        Err(e) => format!("No se pudo escribir: {e}"),
+                    };
+                }
+            }
             ToolbarAction::ResetWindowLayout => {
                 self.windows = WindowVisibility::default();
                 self.reset_window_layout = true;

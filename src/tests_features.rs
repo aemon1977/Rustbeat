@@ -1206,6 +1206,135 @@ fn exporting_uses_the_configured_resampling_quality_not_always_the_default() {
 }
 
 #[test]
+fn mastering_raises_a_quiet_mix_towards_the_streaming_target_without_clipping() {
+    use crate::export::master_buffer;
+    let quiet: Vec<f32> = (0..44100)
+        .map(|i| (i as f32 / 44100.0 * 220.0 * std::f32::consts::TAU).sin() * 0.05)
+        .collect();
+    let mut audio = (quiet.clone(), quiet);
+    let before = energy(&audio.0);
+    master_buffer(&mut audio, 44100);
+    let after = energy(&audio.0);
+    assert!(after > before * 2.0, "debería subir bastante el volumen: antes {before} después {after}");
+    assert!(
+        audio.0.iter().chain(audio.1.iter()).all(|s| s.abs() <= 1.0001),
+        "el limitador no debería dejar pasar nada por encima de 0 dBFS"
+    );
+}
+
+#[test]
+fn mastering_keeps_an_already_loud_mix_from_clipping() {
+    use crate::export::master_buffer;
+    let loud: Vec<f32> = (0..44100)
+        .map(|i| (i as f32 / 44100.0 * 220.0 * std::f32::consts::TAU).sin() * 0.98)
+        .collect();
+    let mut audio = (loud.clone(), loud);
+    master_buffer(&mut audio, 44100);
+    assert!(
+        audio.0.iter().chain(audio.1.iter()).all(|s| s.abs() <= 1.0001),
+        "una mezcla ya alta no debería acabar recortando"
+    );
+}
+
+#[test]
+fn exporting_playlist_tracks_separately_writes_one_file_per_used_track() {
+    use crate::export::*;
+    let mut p = ProjectState::new_empty();
+    p.loop_mode = LoopMode::Song;
+    p.bpm = 120.0;
+    p.metronome_enabled = false;
+    p.playlist_clips.clear();
+    p.samples.insert("a".into(), Arc::new(tone(2.0, 220.0)));
+    p.samples.insert("b".into(), Arc::new(tone(2.0, 440.0)));
+    assert!(p.add_audio_clip("a", 0.0, 1));
+    assert!(p.add_audio_clip("b", 0.0, 1));
+    assert_eq!(p.playlist_clips[0].track_index, 0);
+    assert_eq!(p.playlist_clips[1].track_index, 1);
+
+    let out = tmp("playlist_tracks.wav");
+    let options = Options {
+        mode: LoopMode::Song,
+        format: Format::Wav16,
+        sample_rate: 44100,
+        stems: false,
+        multichannel: false,
+        only: 0,
+        resampling_quality: Default::default(),
+        master: false,
+        playlist_split: Some(false),
+    };
+    // Con 100 pistas de Playlist por defecto, solo las 2 que de verdad llevan un clip cuentan.
+    let written = export_playlist_tracks(&p, &out, options, false).unwrap();
+    assert_eq!(written, 2);
+    let base = out.file_stem().unwrap().to_string_lossy();
+    let track0 = out.with_file_name(format!("{base} - {}.wav", safe_name(&p.playlist_tracks[0].name)));
+    let track1 = out.with_file_name(format!("{base} - {}.wav", safe_name(&p.playlist_tracks[1].name)));
+    assert!(energy(&load_audio(&track0).unwrap().left) > 0.01, "la pista 0 debería sonar por sí sola");
+    assert!(energy(&load_audio(&track1).unwrap().left) > 0.01, "la pista 1 debería sonar por sí sola");
+}
+
+#[test]
+fn exporting_playlist_groups_bundles_grouped_tracks_into_one_file() {
+    use crate::export::*;
+    let mut p = ProjectState::new_empty();
+    p.loop_mode = LoopMode::Song;
+    p.bpm = 120.0;
+    p.metronome_enabled = false;
+    p.playlist_clips.clear();
+    p.samples.insert("a".into(), Arc::new(tone(2.0, 220.0)));
+    p.samples.insert("b".into(), Arc::new(tone(2.0, 440.0)));
+    assert!(p.add_audio_clip("a", 0.0, 1));
+    assert!(p.add_audio_clip("b", 0.0, 1));
+    p.playlist_tracks[1].grouped = true; // pista 1 se une al grupo de la pista 0
+
+    let out = tmp("playlist_groups.wav");
+    let options = Options {
+        mode: LoopMode::Song,
+        format: Format::Wav16,
+        sample_rate: 44100,
+        stems: false,
+        multichannel: false,
+        only: 0,
+        resampling_quality: Default::default(),
+        master: false,
+        playlist_split: Some(true),
+    };
+    let written = export_playlist_tracks(&p, &out, options, true).unwrap();
+    assert_eq!(written, 1, "las dos pistas están en el mismo grupo: un solo archivo");
+    let base = out.file_stem().unwrap().to_string_lossy();
+    let group_file = out.with_file_name(format!("{base} - {}.wav", safe_name(&p.playlist_tracks[0].name)));
+    assert!(energy(&load_audio(&group_file).unwrap().left) > 0.01, "el grupo debería llevar el audio de ambas pistas");
+}
+
+#[test]
+fn compressed_loop_package_round_trips_the_project() {
+    use crate::export::compressed_loop_package;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    let p = clip_project();
+    let out = tmp("paquete.flrs.gz");
+    compressed_loop_package(&p, &out).unwrap();
+    let mut decoded = String::new();
+    GzDecoder::new(std::fs::File::open(&out).unwrap())
+        .read_to_string(&mut decoded)
+        .unwrap();
+    let reloaded: ProjectState = serde_json::from_str(&decoded).unwrap();
+    assert_eq!(reloaded.playlist_clips.len(), p.playlist_clips.len());
+    assert_eq!(reloaded.samples.len(), p.samples.len());
+}
+
+#[test]
+fn project_structure_report_lists_patterns_tracks_and_mixer() {
+    use crate::export::project_structure_report;
+    let p = clip_project();
+    let report = project_structure_report(&p);
+    assert!(report.contains(&p.name));
+    assert!(report.contains(&p.patterns[0].name));
+    assert!(report.contains("Mezclador"));
+    assert!(report.contains(&p.mixer_tracks[1].name));
+}
+
+#[test]
 fn every_export_format_reloads_with_the_right_length() {
     use crate::export::*;
     let p = clip_project();
@@ -1221,7 +1350,7 @@ fn every_export_format_reloads_with_the_right_length() {
                     sample_rate: rate,
                     stems: false,
                 multichannel: false, only: 0,
-                    resampling_quality: Default::default(),
+                    resampling_quality: Default::default(), master: false, playlist_split: None,
                 },
             )
             .unwrap();
@@ -1901,7 +2030,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
                 sample_rate: 44100,
                 stems: false,
                 multichannel: false, only: 0,
-                resampling_quality: Default::default(),
+                resampling_quality: Default::default(), master: false, playlist_split: None,
             },
         )
         .unwrap();
@@ -1925,7 +2054,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
             sample_rate: 48000,
             stems: true,
                 multichannel: false, only: 0,
-            resampling_quality: Default::default(),
+            resampling_quality: Default::default(), master: false, playlist_split: None,
         },
     )
     .unwrap();
@@ -1945,7 +2074,7 @@ fn saved_song_reopens_and_exports_in_every_format() {
     let files = export(
         &p,
         &out,
-        Options { mode: LoopMode::Song, format: Format::Wav24, sample_rate: 48000, stems: true, multichannel: true, only: 0, resampling_quality: Default::default() },
+        Options { mode: LoopMode::Song, format: Format::Wav24, sample_rate: 48000, stems: true, multichannel: true, only: 0, resampling_quality: Default::default(), master: false, playlist_split: None },
     )
     .unwrap();
     assert_eq!(files, 3);
@@ -2905,7 +3034,7 @@ fn export_refuses_to_write_a_mix_when_a_required_plugin_is_missing() {
             sample_rate: 8000,
             stems: false,
                 multichannel: false, only: 0,
-            resampling_quality: Default::default(),
+            resampling_quality: Default::default(), master: false, playlist_split: None,
         },
     );
     assert!(result.unwrap_err().contains("Instrumento ausente"));
@@ -4170,7 +4299,7 @@ fn export_can_take_only_the_chosen_inserts() {
         let files = crate::export::export(
             &p,
             &out,
-            crate::export::Options { mode: LoopMode::Pattern, format: crate::export::Format::Wav16, sample_rate: 44100, stems: true, multichannel: false, only, resampling_quality: Default::default() },
+            crate::export::Options { mode: LoopMode::Pattern, format: crate::export::Format::Wav16, sample_rate: 44100, stems: true, multichannel: false, only, resampling_quality: Default::default(), master: false, playlist_split: None },
         )
         .unwrap();
         let level = energy(&load_audio(&out).unwrap().left);

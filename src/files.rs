@@ -90,6 +90,28 @@ pub fn add_recent(dir: &Path, list: &mut Vec<PathBuf>, path: &Path) {
         std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join("recientes.txt"), text));
 }
 
+const MAX_RECENT_FORMATS: usize = 5;
+
+/// Para Archivo > Exportar > «Último formatos exportados...»: los últimos formatos usados, el
+/// más reciente primero, sin repetidos.
+pub fn load_recent_formats(dir: &Path) -> Vec<crate::export::Format> {
+    std::fs::read_to_string(dir.join("formatos_recientes.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(crate::export::Format::from_key)
+        .take(MAX_RECENT_FORMATS)
+        .collect()
+}
+
+pub fn add_recent_format(dir: &Path, list: &mut Vec<crate::export::Format>, format: crate::export::Format) {
+    list.retain(|f| *f != format);
+    list.insert(0, format);
+    list.truncate(MAX_RECENT_FORMATS);
+    let text: String = list.iter().map(|f| format!("{}\n", f.key())).collect();
+    let _ = std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::write(dir.join("formatos_recientes.txt"), text));
+}
+
 const COPIES_PER_SESSION: u32 = 5;
 const SESSIONS_KEPT: usize = 8;
 

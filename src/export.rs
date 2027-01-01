@@ -11,16 +11,18 @@ pub enum Format {
     Mp3,
     Flac,
     Ogg,
+    M4a,
 }
 
 impl Format {
-    pub const ALL: [Format; 6] = [
+    pub const ALL: [Format; 7] = [
         Format::Wav16,
         Format::Wav24,
         Format::Wav32,
         Format::Mp3,
         Format::Flac,
         Format::Ogg,
+        Format::M4a,
     ];
 
     pub fn label(self) -> &'static str {
@@ -31,6 +33,7 @@ impl Format {
             Format::Mp3 => "MP3 320 kbps",
             Format::Flac => "FLAC (sin pérdida)",
             Format::Ogg => "OGG Vorbis",
+            Format::M4a => "M4A (AAC) 256 kbps",
         }
     }
 
@@ -40,7 +43,26 @@ impl Format {
             Format::Mp3 => "mp3",
             Format::Flac => "flac",
             Format::Ogg => "ogg",
+            Format::M4a => "m4a",
         }
+    }
+
+    /// Clave estable para persistir en disco (ver `recent_formats`): a diferencia de `label`,
+    /// no cambia si se retoca el texto que ve el usuario.
+    pub fn key(self) -> &'static str {
+        match self {
+            Format::Wav16 => "wav16",
+            Format::Wav24 => "wav24",
+            Format::Wav32 => "wav32",
+            Format::Mp3 => "mp3",
+            Format::Flac => "flac",
+            Format::Ogg => "ogg",
+            Format::M4a => "m4a",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Format> {
+        Self::ALL.into_iter().find(|f| f.key() == key)
     }
 }
 
@@ -58,6 +80,11 @@ pub struct Options {
     /// el ajuste del usuario es un ajuste del motor en vivo, no del proyecto, así que hay que
     /// pasárselo a mano o la exportación siempre usaría la calidad por defecto (Lineal).
     pub resampling_quality: crate::audio_settings::ResamplingQuality,
+    /// Masterizar antes de escribir (ver `master_buffer`): limitador de techo + ajuste de volumen.
+    pub master: bool,
+    /// `None`: una sola mezcla. `Some(false)`: un archivo por pista de la Playlist. `Some(true)`:
+    /// un archivo por grupo de pistas (pistas consecutivas con `grouped`, ver `track_groups`).
+    pub playlist_split: Option<bool>,
 }
 
 pub type Stereo = (Vec<f32>, Vec<f32>);
@@ -200,7 +227,7 @@ pub fn write_audio(
         Format::Wav24 => return write_wav(path, sample_rate, &audio.0, &audio.1, Depth::Int24),
         Format::Wav32 => return write_wav(path, sample_rate, &audio.0, &audio.1, Depth::Float32),
         Format::Flac => Depth::Int24,
-        Format::Mp3 | Format::Ogg => Depth::Float32,
+        Format::Mp3 | Format::Ogg | Format::M4a => Depth::Float32,
     };
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp.wav");
@@ -209,6 +236,7 @@ pub fn write_audio(
     let codec: &[&str] = match format {
         Format::Mp3 => &["-codec:a", "libmp3lame", "-b:a", "320k"],
         Format::Ogg => &["-codec:a", "libvorbis", "-q:a", "7"],
+        Format::M4a => &["-codec:a", "aac", "-b:a", "256k"],
         _ => &["-codec:a", "flac"],
     };
     // argumentos sueltos, sin shell: los nombres de archivo no se interpretan
@@ -230,6 +258,176 @@ pub fn write_audio(
             format.extension()
         )),
     }
+}
+
+/// Masteriza la mezcla final antes de escribirla: ajusta el volumen a un nivel de referencia de
+/// streaming y mete un limitador de techo detrás para que el ajuste nunca recorte.
+///
+/// ponytail: el volumen se mide con RMS global de toda la mezcla, no con el filtro de ponderación
+/// K y la puerta de silencio de ITU-R BS.1770 (el "LUFS" de verdad); es una aproximación razonable
+/// para audio ya mezclado. Si hace falta cumplir el requisito exacto de alguna plataforma de
+/// streaming, hay que implementar BS.1770 de verdad.
+pub fn master_buffer(audio: &mut Stereo, sample_rate: u32) {
+    const TARGET_RMS_DB: f32 = -14.0;
+    let (l, r) = audio;
+    let n = l.len();
+    if n > 0 {
+        let sum_sq: f64 = l.iter().zip(r.iter()).map(|(a, b)| (*a as f64).powi(2) + (*b as f64).powi(2)).sum();
+        let rms = ((sum_sq / (2 * n) as f64).sqrt()) as f32;
+        if rms > 1e-9 {
+            let rms_db = 20.0 * rms.log10();
+            let gain_db = (TARGET_RMS_DB - rms_db).clamp(-24.0, 24.0);
+            let gain = 10f32.powf(gain_db / 20.0);
+            for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                *a *= gain;
+                *b *= gain;
+            }
+        }
+    }
+    let mut limiter = crate::effects::LimiterDsp::default();
+    let fx = crate::model::MixerEffect::new(0, crate::model::EffectType::Limiter);
+    for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+        let [nl, nr] = limiter.process([*a, *b], &fx, sample_rate as f32);
+        *a = nl;
+        *b = nr;
+    }
+}
+
+/// Agrupa las pistas de la Playlist en tramos consecutivos: una pista sin `grouped` (o la
+/// primera) empieza un grupo nuevo, las siguientes con `grouped` se le suman. Mismo criterio que
+/// `ProjectState::visible_tracks`.
+fn track_groups(tracks: &[crate::model::PlaylistTrack]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, t) in tracks.iter().enumerate() {
+        if !t.grouped || i == 0 {
+            groups.push((t.name.clone(), vec![i]));
+        } else if let Some(last) = groups.last_mut() {
+            last.1.push(i);
+        }
+    }
+    groups
+}
+
+/// Exporta un archivo por pista (o por grupo de pistas) de la Playlist: aísla cada una mediante
+/// `solo` y renderiza la canción entera para cada una, igual que "Todas las pistas de la
+/// Playlist"/"Todos los grupos de pistas de la Playlist" en FL Studio.
+pub fn export_playlist_tracks(
+    project: &ProjectState,
+    path: &Path,
+    options: Options,
+    by_group: bool,
+) -> Result<usize, String> {
+    let units: Vec<(String, Vec<usize>)> = if by_group {
+        track_groups(&project.playlist_tracks)
+    } else {
+        project
+            .playlist_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), vec![i]))
+            .collect()
+    };
+    // Con 100 pistas de Playlist por defecto, exportar las vacías sería lento y solo daría
+    // archivos en silencio: se salta lo que no tiene ningún clip.
+    let units: Vec<(String, Vec<usize>)> = units
+        .into_iter()
+        .filter(|(_, indices)| {
+            project
+                .playlist_clips
+                .iter()
+                .any(|c| indices.contains(&c.track_index))
+        })
+        .collect();
+    let base = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut written = 0;
+    for (name, indices) in units {
+        let mut chosen = project.clone();
+        for (i, track) in chosen.playlist_tracks.iter_mut().enumerate() {
+            track.solo = indices.contains(&i);
+        }
+        let mut rendered = render(
+            &chosen,
+            LoopMode::Song,
+            options.sample_rate,
+            false,
+            options.resampling_quality,
+        );
+        if !rendered.plugin_errors.is_empty() {
+            return Err(format!(
+                "No se puede exportar con plugins que faltan o no se pudieron cargar:\n{}",
+                rendered.plugin_errors.join("\n")
+            ));
+        }
+        if options.master {
+            master_buffer(&mut rendered.master, options.sample_rate);
+        }
+        let file = path.with_file_name(format!(
+            "{base} - {}.{}",
+            safe_name(&name),
+            options.format.extension()
+        ));
+        write_audio(&file, options.format, options.sample_rate, &rendered.master)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Informe legible de la estructura del proyecto: patrones, pistas de la Playlist y mezclador.
+pub fn project_structure_report(project: &ProjectState) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Proyecto: {}\n", project.name));
+    out.push_str(&format!(
+        "Tempo: {} BPM, {} tiempos por compás\n\n",
+        project.bpm, project.beats_per_bar
+    ));
+    out.push_str("Patrones:\n");
+    for p in &project.patterns {
+        out.push_str(&format!("  - {} ({} pasos)\n", p.name, p.length_steps));
+    }
+    out.push_str("\nPistas de la Playlist:\n");
+    for (name, indices) in track_groups(&project.playlist_tracks) {
+        if indices.len() > 1 {
+            out.push_str(&format!("  - Grupo \"{name}\" ({} pistas)\n", indices.len()));
+        }
+        for i in indices {
+            let t = &project.playlist_tracks[i];
+            let flags = match (t.muted, t.solo) {
+                (true, _) => " [silenciada]",
+                (_, true) => " [solo]",
+                _ => "",
+            };
+            out.push_str(&format!("    - {}{flags}\n", t.name));
+        }
+    }
+    out.push_str("\nMezclador:\n");
+    for (i, m) in project.mixer_tracks.iter().enumerate() {
+        out.push_str(&format!(
+            "  {i:02}  {}  vol={:.2}  efectos={}\n",
+            m.name,
+            m.volume,
+            m.effects.len()
+        ));
+    }
+    out
+}
+
+/// El mismo proyecto que escribe "Guardar", pero comprimido con gzip en vez de en el .flrs de
+/// siempre (que ya comprime cada muestra de audio por separado, ver `formats::pcm_base64`):
+/// un solo archivo más pequeño para compartir, equivalente al "paquete de loop comprimido" de FL.
+pub fn compressed_loop_package(project: &ProjectState, path: &Path) -> Result<(), String> {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let mut on_disk = project.clone();
+    on_disk.drop_unused_samples();
+    let json = serde_json::to_vec(&on_disk).map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = GzEncoder::new(file, Compression::default());
+    encoder.write_all(&json).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Nombre válido como parte de un archivo
@@ -255,7 +453,7 @@ pub fn export(project: &ProjectState, path: &Path, options: Options) -> Result<u
             track.solo = options.only >> i & 1 == 1;
         }
     }
-    let rendered = render(
+    let mut rendered = render(
         &chosen,
         options.mode,
         options.sample_rate,
@@ -267,6 +465,9 @@ pub fn export(project: &ProjectState, path: &Path, options: Options) -> Result<u
             "No se puede exportar con plugins que faltan o no se pudieron cargar:\n{}",
             rendered.plugin_errors.join("\n")
         ));
+    }
+    if options.master {
+        master_buffer(&mut rendered.master, options.sample_rate);
     }
     write_audio(path, options.format, options.sample_rate, &rendered.master)?;
     let base = path

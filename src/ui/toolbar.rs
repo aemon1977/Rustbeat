@@ -13,8 +13,13 @@ pub enum ToolbarAction {
     NewProject,
     OpenProject,
     SaveProject,
-    ExportWavPattern(export::Format),
-    ExportWavSong(export::Format),
+    ExportAudio(export::Format),
+    ExportMaster(export::Format),
+    ExportPlaylistTracks(export::Format),
+    ExportPlaylistGroups(export::Format),
+    ExportProjectStructure,
+    ExportProjectData,
+    ExportLoopPackage,
     LoadPreset(&'static str),
     ResetWindowLayout,
     Undo,
@@ -93,6 +98,7 @@ pub fn draw_toolbar(
     audio_recording: bool,
     recent: &[std::path::PathBuf],
     autosaves: &[(std::path::PathBuf, std::time::SystemTime)],
+    recent_export_formats: &[export::Format],
 ) -> ToolbarAction {
     let mut action = ToolbarAction::None;
     let is_playing = audio
@@ -176,29 +182,96 @@ pub fn draw_toolbar(
                         action = ToolbarAction::ImportMidi;
                         ui.close();
                     }
-                    if ui.button("Exportar Patrón a MIDI...").clicked() {
-                        action = ToolbarAction::ExportMidi;
-                        ui.close();
-                    }
                     if ui.button("Exportar proyecto a .flp (FL Studio)...").clicked() {
                         action = ToolbarAction::ExportFlp;
                         ui.close();
                     }
                     ui.separator();
-                    ui.menu_button("Exportar patrón a audio", |ui| {
-                        for format in export::Format::ALL {
-                            if ui.button(format.label()).clicked() {
-                                action = ToolbarAction::ExportWavPattern(format);
-                                ui.close();
-                            }
+                    // Mismo orden y mismas entradas que Archivo > Exportar en FL Studio; lo que
+                    // Rustbeat no hace todavía (vídeo, grupos sin pistas agrupadas) se queda como
+                    // placeholder deshabilitado en vez de no aparecer. «Subir...» no aparece: es
+                    // subir a la nube de Image-Line, que Rustbeat no usa.
+                    ui.menu_button("Exportar", |ui| {
+                        if ui.button("Archivo de onda...   (W)   Ctrl+R").clicked() {
+                            action = ToolbarAction::ExportAudio(export::Format::Wav16);
+                            ui.close();
                         }
-                    });
-                    ui.menu_button("Exportar canción a audio", |ui| {
-                        for format in export::Format::ALL {
-                            if ui.button(format.label()).clicked() {
-                                action = ToolbarAction::ExportWavSong(format);
-                                ui.close();
+                        if ui.button("Archivo MP3...   (3)   Shift+Ctrl+R").clicked() {
+                            action = ToolbarAction::ExportAudio(export::Format::Mp3);
+                            ui.close();
+                        }
+                        if ui.button("Archivo OGG...   (O)").clicked() {
+                            action = ToolbarAction::ExportAudio(export::Format::Ogg);
+                            ui.close();
+                        }
+                        if ui.button("Archivo FLAC...   (F)").clicked() {
+                            action = ToolbarAction::ExportAudio(export::Format::Flac);
+                            ui.close();
+                        }
+                        if ui.button("Archivo MIDI...   (M)   Shift+Ctrl+M").clicked() {
+                            action = ToolbarAction::ExportMidi;
+                            ui.close();
+                        }
+                        if ui.button("Archivo M4A...   (M)").clicked() {
+                            action = ToolbarAction::ExportAudio(export::Format::M4a);
+                            ui.close();
+                        }
+                        ui.menu_button("Último formatos exportados...", |ui| {
+                            if recent_export_formats.is_empty() {
+                                ui.label("Todavía no se ha exportado nada");
                             }
+                            for format in recent_export_formats {
+                                if ui.button(format.label()).clicked() {
+                                    action = ToolbarAction::ExportAudio(*format);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        // «Masterizar»: limitador de techo + ajuste de volumen sobre la mezcla
+                        // final, nada de nube (ver `export::master_buffer`).
+                        ui.menu_button("Maestro... (masterizar)   Ctrl+Alt+M", |ui| {
+                            for format in export::Format::ALL {
+                                if ui.button(format.label()).clicked() {
+                                    action = ToolbarAction::ExportMaster(format);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.menu_button("Todas las pistas de la playlist   (A)", |ui| {
+                            for format in export::Format::ALL {
+                                if ui.button(format.label()).clicked() {
+                                    action = ToolbarAction::ExportPlaylistTracks(format);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("Todos los grupos de pistas de la playlist   (G)", |ui| {
+                            for format in export::Format::ALL {
+                                if ui.button(format.label()).clicked() {
+                                    action = ToolbarAction::ExportPlaylistGroups(format);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.label(egui::RichText::new("Video").weak());
+                        ui.add_enabled(false, egui::Button::new("Archivo de vídeo..."))
+                            .on_disabled_hover_text("No implementado todavía en Rustbeat.");
+                        ui.separator();
+                        ui.label(egui::RichText::new("Proyecto").weak());
+                        if ui.button("Paquete de loop comprimido   (Z)").clicked() {
+                            action = ToolbarAction::ExportLoopPackage;
+                            ui.close();
+                        }
+                        if ui.button("Estructura del proyecto   (B)").clicked() {
+                            action = ToolbarAction::ExportProjectStructure;
+                            ui.close();
+                        }
+                        if ui.button("Archivo de datos del proyecto   (D)").clicked() {
+                            action = ToolbarAction::ExportProjectData;
+                            ui.close();
                         }
                     });
                 });

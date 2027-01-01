@@ -2940,6 +2940,8 @@ pub fn render_project_to_wav(
         stems: false,
         multichannel: false, only: 0,
         resampling_quality: crate::audio_settings::ResamplingQuality::default(),
+        master: false,
+        playlist_split: None,
     };
     crate::export::export(project, path, options).map(|_| ())
 }
