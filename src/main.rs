@@ -533,15 +533,29 @@ fn raw_asio_input_dump(line: &mut dyn FnMut(&str)) {
         }
     });
 
-    if let Err(e) = driver.prepare_output_stream(None, 2.min(channels.outs.max(0) as usize).max(1), None) {
-        line(&format!("[D] ERROR al preparar la salida: {e}"));
-        return;
-    }
     let out_streams = driver.streams();
+    match driver.prepare_output_stream(None, 2.min(channels.outs.max(0) as usize).max(1), None) {
+        Ok(new_streams) => {
+            if let Ok(mut s) = out_streams.lock() {
+                *s = new_streams;
+            }
+        }
+        Err(e) => {
+            line(&format!("[D] ERROR al preparar la salida: {e}"));
+            return;
+        }
+    }
     let existing_output = out_streams.lock().ok().and_then(|mut s| s.output.take());
-    if let Err(e) = driver.prepare_input_stream(existing_output, 2.min(channels.ins.max(0) as usize).max(1), None) {
-        line(&format!("[D] ERROR al preparar la entrada: {e}"));
-        return;
+    match driver.prepare_input_stream(existing_output, 2.min(channels.ins.max(0) as usize).max(1), None) {
+        Ok(new_streams) => {
+            if let Ok(mut s) = out_streams.lock() {
+                *s = new_streams;
+            }
+        }
+        Err(e) => {
+            line(&format!("[D] ERROR al preparar la entrada: {e}"));
+            return;
+        }
     }
     if let Err(e) = driver.start() {
         line(&format!("[D] ERROR al arrancar: {e}"));
