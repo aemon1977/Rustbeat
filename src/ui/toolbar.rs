@@ -1,4 +1,5 @@
 use crate::audio::{AudioCommand, AudioEngineHandle};
+use crate::export;
 use crate::model::{LoopMode, NoteEvent, ProjectState};
 use crate::ui::theme::{
     BG_HEADER, BG_PANEL_DARK, BG_TOOLBAR, BG_WELL, BORDER_DARK, BORDER_LIGHT, FL_GREEN, FL_ORANGE,
@@ -12,8 +13,8 @@ pub enum ToolbarAction {
     NewProject,
     OpenProject,
     SaveProject,
-    ExportWavPattern,
-    ExportWavSong,
+    ExportWavPattern(export::Format),
+    ExportWavSong(export::Format),
     LoadPreset(&'static str),
     ResetWindowLayout,
     Undo,
@@ -184,14 +185,22 @@ pub fn draw_toolbar(
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Exportar patrón a audio...").clicked() {
-                        action = ToolbarAction::ExportWavPattern;
-                        ui.close();
-                    }
-                    if ui.button("Exportar canción a audio...").clicked() {
-                        action = ToolbarAction::ExportWavSong;
-                        ui.close();
-                    }
+                    ui.menu_button("Exportar patrón a audio", |ui| {
+                        for format in export::Format::ALL {
+                            if ui.button(format.label()).clicked() {
+                                action = ToolbarAction::ExportWavPattern(format);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("Exportar canción a audio", |ui| {
+                        for format in export::Format::ALL {
+                            if ui.button(format.label()).clicked() {
+                                action = ToolbarAction::ExportWavSong(format);
+                                ui.close();
+                            }
+                        }
+                    });
                 });
 
                 flat_menu(ui, "EDITAR", |ui| {

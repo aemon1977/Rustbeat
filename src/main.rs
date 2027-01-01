@@ -1499,7 +1499,7 @@ use egui::{Key, Modifiers};
             if !typing && i.consume_key(Modifiers::NONE, Key::F10) {
                 Some(ToolbarAction::AudioSettings)
             } else if !typing && i.consume_key(Modifiers::COMMAND, Key::R) {
-                Some(ToolbarAction::ExportWavSong)
+                Some(ToolbarAction::ExportWavSong(export::Format::Wav16))
             } else if !typing && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::M) {
                 Some(ToolbarAction::ExportMidi)
             } else if !typing && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::H) {
@@ -1608,7 +1608,7 @@ use egui::{Key, Modifiers};
         }
     }
 
-    fn open_export(&mut self, mode: LoopMode) {
+    fn open_export(&mut self, mode: LoopMode, format: export::Format) {
         if license::load().is_none() {
             self.license_open = true;
             self.license_message = "Versión de prueba: activa una licencia (Ayuda > Activar licencia) para poder exportar.".into();
@@ -1617,7 +1617,7 @@ use egui::{Key, Modifiers};
         }
         self.export_dialog = Some(export::Options {
             mode,
-            format: export::Format::Wav16,
+            format,
             sample_rate: 44100,
             stems: false,
             multichannel: false, only: 0,
@@ -2328,8 +2328,8 @@ impl eframe::App for FlRustStudioApp {
             ToolbarAction::SaveProjectAs => {
                 self.save(true);
             }
-            ToolbarAction::ExportWavPattern => self.open_export(LoopMode::Pattern),
-            ToolbarAction::ExportWavSong => self.open_export(LoopMode::Song),
+            ToolbarAction::ExportWavPattern(format) => self.open_export(LoopMode::Pattern, format),
+            ToolbarAction::ExportWavSong(format) => self.open_export(LoopMode::Song, format),
             ToolbarAction::ResetWindowLayout => {
                 self.windows = WindowVisibility::default();
                 self.reset_window_layout = true;
