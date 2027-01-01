@@ -39,6 +39,14 @@ self-replace = "1.5.1"
 # backend de `native-tls` ni siquiera se compila ahí).
 native-tls = { version = "0.2.18", features = ["vendored"] }
 
+[patch.crates-io]
+# cpal 0.18.2: en WASAPI compartido, `IAudioClient::Initialize` clásico ignora el tamaño de búfer
+# pedido para el período real del callback (siempre usa `GetDevicePeriod()` por defecto, ~10-20
+# ms según el dispositivo) — Windows solo deja bajar de ahí en modo compartido con la API moderna
+# `IAudioClient3`/`InitializeSharedAudioStream`, que si está disponible permite pedir el período
+# mínimo que soporte el hardware. Parche en vendor/, ver su src/host/wasapi/device.rs.
+cpal = { path = "vendor/cpal-0.18.2" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
