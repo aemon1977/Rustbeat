@@ -615,6 +615,108 @@ fn asio_probe(mode: String) {
             line!("[E1] driver_crudo tras la prueba: entradas={raw_e} salidas={raw_x}");
         }
 
+        // W: captura el MISMO micrófono pero por WASAPI, sin tocar ASIO en absoluto, para saber
+        // si la señal rara (pico~0.5 constante, histograma con dos bultos en vez de una campana
+        // centrada en 0) es del propio hardware/controlador de Windows o de nuestra capa ASIO
+        // (cpal/asio-sys vendorizados). Si WASAPI sale limpio (silencio/ruido de fondo normal) y
+        // ASIO sigue dando esa señal rara, el fallo está en nuestra capa ASIO. Si WASAPI también
+        // la da, el fallo es del hardware/Windows y no se puede arreglar desde aquí.
+        "w" => {
+            #[cfg(windows)]
+            {
+                line!("-- W: captura del micrófono por WASAPI (sin ASIO) durante 3s --");
+                match cpal::host_from_id(cpal::HostId::Wasapi) {
+                    Ok(host) => {
+                        let mut chosen = None;
+                        if let Ok(devices) = host.input_devices() {
+                            for d in devices {
+                                if let Ok(name) = d.name() {
+                                    line!("[W] dispositivo de entrada WASAPI visto: {name}");
+                                    if chosen.is_none()
+                                        && (name.to_lowercase().contains("g435")
+                                            || name.to_lowercase().contains("micr"))
+                                    {
+                                        chosen = Some(d);
+                                    }
+                                }
+                            }
+                        }
+                        let device = chosen.or_else(|| host.default_input_device());
+                        match device {
+                            None => line!("[W] ERROR: no hay ningún dispositivo de entrada WASAPI"),
+                            Some(device) => {
+                                let name = device.name().unwrap_or_else(|_| "?".into());
+                                match device.default_input_config() {
+                                    Ok(supported) => {
+                                        line!(
+                                            "[W] usando: {name} ({} Hz, {:?}, {} canales)",
+                                            supported.sample_rate().0,
+                                            supported.sample_format(),
+                                            supported.channels()
+                                        );
+                                        let channels = supported.channels() as usize;
+                                        let sample_rate = supported.sample_rate().0;
+                                        let config: cpal::StreamConfig = supported.clone().into();
+                                        let captured: std::sync::Arc<std::sync::Mutex<Vec<f32>>> =
+                                            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                                        let captured_cb = captured.clone();
+                                        let err_fn = |e| eprintln!("[W] error de flujo: {e}");
+                                        let stream_result = match supported.sample_format() {
+                                            cpal::SampleFormat::F32 => device.build_input_stream(
+                                                &config,
+                                                move |data: &[f32], _| {
+                                                    captured_cb.lock().unwrap().extend_from_slice(data);
+                                                },
+                                                err_fn,
+                                                None,
+                                            ),
+                                            cpal::SampleFormat::I16 => device.build_input_stream(
+                                                &config,
+                                                move |data: &[i16], _| {
+                                                    let mut c = captured_cb.lock().unwrap();
+                                                    c.extend(data.iter().map(|s| *s as f32 / 32768.0));
+                                                },
+                                                err_fn,
+                                                None,
+                                            ),
+                                            other => {
+                                                line!("[W] ERROR: formato no manejado por la sonda: {other:?}");
+                                                Err(cpal::BuildStreamError::StreamConfigNotSupported)
+                                            }
+                                        };
+                                        match stream_result {
+                                            Ok(stream) => {
+                                                use cpal::traits::StreamTrait;
+                                                if let Err(e) = stream.play() {
+                                                    line!("[W] ERROR al arrancar el flujo: {e}");
+                                                } else {
+                                                    std::thread::sleep(Duration::from_millis(3000));
+                                                    let data = captured.lock().unwrap().clone();
+                                                    let peak = data.iter().fold(0f32, |m, v| m.max(v.abs()));
+                                                    let rms = if data.is_empty() {
+                                                        0.0
+                                                    } else {
+                                                        (data.iter().map(|v| v * v).sum::<f32>() / data.len() as f32).sqrt()
+                                                    };
+                                                    line!("[W] muestras={} pico={:.5} rms={:.5}", data.len(), peak, rms);
+                                                    dump_captured_wav(&mut |s: &str| line!("{s}"), "w_wasapi", &data, channels, sample_rate);
+                                                }
+                                            }
+                                            Err(e) => line!("[W] ERROR al construir el flujo: {e}"),
+                                        }
+                                    }
+                                    Err(e) => line!("[W] ERROR default_input_config: {e}"),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => line!("[W] ERROR host WASAPI: {e}"),
+                }
+            }
+            #[cfg(not(windows))]
+            line!("[W] esta sonda es solo para Windows");
+        }
+
         // L: mide de verdad lo que sale por el altavoz (loopback WASAPI) mientras ASIO
         // reproduce primero un tono de 440Hz a volumen bajo (control positivo: si el loopback
         // no recoge el tono, el problema es el propio método de medida, no ASIO) y luego
